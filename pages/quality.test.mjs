@@ -5,6 +5,7 @@ import { normalizeKorean, quietCuts, speechGroups, voiceReference } from './qual
 test('reads Korean clocks, decimals, dates, and counters in context', () => {
   assert.equal(normalizeKorean('2시 30분에 3명이 3.5%를 확인합니다.'), '두 시 삼십분에 세 명이 삼 점 오 퍼센트를 확인합니다.');
   assert.equal(normalizeKorean('2026-10-12 09:08'), '이천이십육 년 시 월 십이 일 아홉 시 팔 분');
+  assert.equal(normalizeKorean('6월에 만나요. 10월12일에도 만나요.'), '유 월에 만나요. 시 월 십이일에도 만나요.');
   assert.equal(normalizeKorean('금액은 1,500원입니다. 20명에게 안내합니다.'), '금액은 천오백원입니다. 스무 명에게 안내합니다.');
 });
 

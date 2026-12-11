@@ -43,6 +43,8 @@ export function normalizeKorean(text) {
       (_, hour, minute, second) => `${readHour(hour)} 시 ${readInteger(String(Number(minute)))} 분${second ? ` ${readInteger(String(Number(second)))} 초` : ''}`)
     .replace(/(?<![\dA-Za-z])([1-9]\d{3})[./-](0?[1-9]|1[0-2])[./-](0?[1-9]|[12]\d|3[01])(?![\d./-])/g,
       (_, year, month, day) => `${readInteger(year)} 년 ${({ 6: '유', 10: '시' })[Number(month)] || readInteger(String(Number(month)))} 월 ${readInteger(String(Number(day)))} 일`)
+    .replace(/(?<![\dA-Za-z.])(0?6|10)[ \t]*월(?=$|[\s\d.,!?…]|(?:부터|까지|[은는이가을를에의엔])(?![가-힣]))/g,
+      (match, month, index, input) => `${Number(month) === 6 ? '유' : '시'} 월${/\d/.test(input[index + match.length] ?? '') ? ' ' : ''}`)
     .replace(/(?<![\dA-Za-z.+-])(\d{1,2})[ \t]*(시간|시|개|명|장|권|대|잔|마리|살)(?=$|[\s\d.,!?…]|(?:에게|에서|부터|까지|[은는이가을를에도씩])(?=$|[\s.,!?…]))/g,
       (_, value, unit) => {
         const count = Number(value);
