@@ -4,20 +4,35 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import logging
 from pathlib import Path
 import shutil
+from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
+import onnx
+from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
+
 ROOT = Path(__file__).resolve().parent.parent
-MODEL_URL = (
-    "https://huggingface.co/ipsilondev/chatterbox-multilingual-ONNX-q4/resolve/"
-    "aa4a29a4535badd08b38d55e17112a2bce9a84f0/"
-)
+MODEL_REVISION = "19b94afe41de738624b2f3afc75b4cd56221fbeb"
+MODEL_URL = f"https://huggingface.co/Masterx/chatterbox-multilingual-v3-ONNX/resolve/{MODEL_REVISION}/"
 MODELS = {
-    "conditional_decoder": "0a7fae0f1c2a94f02e4a30e15242b9119be7b4b0428306e0dd9038e05328b85e",
-    "embed_tokens": "b213e0cf547c2de64146de96781ae8742a130fe54e1f577bc7e5ec6cfb39be06",
-    "language_model": "d4f8bde071758d8e869a5b78e16d78d17c55ec594d445781f29e1ebcf39f1865",
-    "speech_encoder": "7d32d3d75572c76cb7cd9e0489932fc758e242780c85ecd16bf6a3c2f0744838",
+    "conditional_decoder": (
+        "conditional_decoder", "f494d8fed14f269e969a58ccbd627cdfb5eb889d0816c7fde09621fdcb160128",
+        "f41f149c1a30c273133739e873294e28dbc3c4ae6376b0a501e9cd21de286835", True,
+    ),
+    "embed_tokens": (
+        "embed_tokens", "c8dd692ee8dfc9099baf39c8074e9bcc0a760e8c25ae1cac4a8c62c7cf4536bc",
+        "d263116bec8ae582953c99bdffa9ecd53914d1ae2732da8455e361ed5baa2a9a", False,
+    ),
+    "language_model": (
+        "language_model_q4", "91846c24706116f87b39aac5b13aa1a67243b6f973bc433327d143b8eff9fde6",
+        "621a963492f871ccc841592c6ca117bf88dbea4c0c25d61be4391197c8b878b0", False,
+    ),
+    "speech_encoder": (
+        "speech_encoder", "012a9583c0a9560afa11307b585f1e799fca0e1701bdae53fa34766da78f8eae",
+        "f1f663a1a03aa885f8f0fcaa730dd8dfbce8caad514093b13c9682a4a2842990", True,
+    ),
 }
 PART_BYTES = 32 * 1024 * 1024
 
@@ -28,37 +43,62 @@ def get_model_file(relative, model_source):
     return urlopen(MODEL_URL + relative, timeout=90)
 
 
-def build_model(name, expected_sha, destination, model_source):
+def stage_model_file(filename, expected_sha, folder, model_source):
     digest = hashlib.sha256()
+    recorded = folder / filename
+    with get_model_file(f"onnx/{filename}", model_source) as original, recorded.open("wb") as output:
+        while data := original.read(PART_BYTES):
+            digest.update(data)
+            output.write(data)
+    if digest.hexdigest() != expected_sha:
+        raise ValueError(f"Unexpected SHA-256 for {filename}")
+    return recorded
+
+
+def build_model(name, spec, destination, model_source):
+    source, graph_sha, data_sha, quantize = spec
     size = 0
     parts = []
-    with get_model_file(f"onnx/{name}.onnx", model_source) as model:
-        while data := model.read(PART_BYTES):
-            part = f"{name}-{len(parts):02d}.bin"
-            (destination / part).write_bytes(data)
-            digest.update(data)
-            size += len(data)
-            parts.append(part)
-    if digest.hexdigest() != expected_sha:
-        raise ValueError(f"Unexpected SHA-256 for {name}")
-    print(f"Verified {name}: {size:,} bytes", flush=True)
+    with TemporaryDirectory() as temp:
+        folder = Path(temp)
+        source_graph = stage_model_file(f"{source}.onnx", graph_sha, folder, model_source)
+        stage_model_file(f"{source}.onnx_data", data_sha, folder, model_source)
+        graph = onnx.load(source_graph)
+        combined = folder / "browser.onnx"
+        if quantize:
+            quantizer = MatMulNBitsQuantizer(graph, block_size=32, is_symmetric=True)
+            quantizer.process()
+            quantizer.model.save_model_to_file(str(combined), use_external_data_format=False)
+        else:
+            onnx.save_model(graph, combined, save_as_external_data=False)
+        with combined.open("rb") as model:
+            while data := model.read(PART_BYTES):
+                part = f"{name}-{len(parts):02d}.bin"
+                (destination / part).write_bytes(data)
+                size += len(data)
+                parts.append(part)
+    print(f"Verified and packed {name}: {size:,} bytes", flush=True)
     return {"size": size, "parts": parts}
 
 
 def build(output, node_modules, model_source):
-    models = output / "models"
+    model_dir = f"models-{MODEL_REVISION[:12]}-q4"
+    models = output / model_dir
     vendor = output / "vendor"
     models.mkdir(parents=True, exist_ok=True)
     vendor.mkdir(exist_ok=True)
     engine = (ROOT / "pages/engine.js").read_text(encoding="utf-8")
-    inference = (ROOT / "pages/inference.js").read_bytes()
-    version = hashlib.sha256(engine.encode("utf-8") + inference).hexdigest()[:12]
+    inference = (ROOT / "pages/inference.js").read_text(encoding="utf-8")
+    quality = (ROOT / "pages/quality.js").read_text(encoding="utf-8")
+    version = hashlib.sha256((engine + inference + quality + model_dir).encode("utf-8")).hexdigest()[:12]
     html = (ROOT / "index.html").read_text(encoding="utf-8")
     html = html.replace('<html lang="ko">', '<html lang="ko" data-engine="browser">', 1)
     html = html.replace("import('./engine.js')", f"import('./engine-{version}.js')", 1)
     (output / "index.html").write_text(html, encoding="utf-8")
     (output / f"engine-{version}.js").write_text(engine.replace("./inference.js", f"./inference-{version}.js", 1), encoding="utf-8")
-    (output / f"inference-{version}.js").write_bytes(inference)
+    inference = inference.replace("./quality.js", f"./quality-{version}.js", 1).replace("./models/", f"./{model_dir}/", 1)
+    (output / f"inference-{version}.js").write_text(inference, encoding="utf-8")
+    (output / f"quality-{version}.js").write_text(quality, encoding="utf-8")
     shutil.copyfile(ROOT / "recorder-worklet.js", output / "recorder-worklet.js")
 
     browser_files = {
@@ -92,14 +132,13 @@ def build(output, node_modules, model_source):
         "Chatterbox model (MIT): " + MODEL_URL.split("/resolve/")[0] + "\n",
         encoding="utf-8",
     )
-    for name in ("tokenizer.json", "tokenizer_config.json"):
-        with get_model_file(name, model_source) as response:
-            (models / name).write_bytes(response.read())
+    with get_model_file("tokenizer.json", model_source) as response:
+        (models / "tokenizer.json").write_bytes(response.read())
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         builds = {
-            name: executor.submit(build_model, name, sha, models, model_source)
-            for name, sha in MODELS.items()
+            name: executor.submit(build_model, name, spec, models, model_source)
+            for name, spec in MODELS.items()
         }
         manifest = {name: future.result() for name, future in builds.items()}
     (models / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
@@ -110,6 +149,7 @@ def build(output, node_modules, model_source):
 
 
 if __name__ == "__main__":
+    logging.getLogger("onnxruntime.quantization.matmul_nbits_quantizer").setLevel(logging.WARNING)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("node_modules", type=Path)

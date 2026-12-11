@@ -2,6 +2,7 @@ import { InferenceSession, Tensor, env } from './vendor/ort.wasm.min.js';
 import { Tokenizer } from './vendor/tokenizers.min.js';
 import { Mp3Encoder } from './vendor/lamejs.js';
 import { SimpleFilter, SoundTouch } from './vendor/soundtouch.js';
+import { fadeEdges, quietCuts, speechGroups, voiceReference } from './quality.js';
 
 const sampleRate = 24000;
 const textStart = 255;
@@ -59,26 +60,6 @@ function concat(arrays, ArrayType) {
   return result;
 }
 
-function withoutEdgeSilence(samples) {
-  const frameSize = 480;
-  let first = -1;
-  let last = 0;
-  for (let start = 0; start < samples.length; start += frameSize) {
-    const frame = samples.subarray(start, start + frameSize);
-    const energy = frame.reduce((sum, value) => sum + value * value, 0);
-    if (energy >= frame.length * (64 / 32768) ** 2) {
-      if (first < 0) first = start;
-      last = start + frame.length;
-    }
-  }
-  if (first === -1) return samples;
-  const padding = sampleRate * 0.16;
-  const minimum = sampleRate * 3;
-  const start = Math.max(0, first - padding);
-  const end = Math.min(samples.length, Math.max(last + padding, start + minimum));
-  return samples.subarray(Math.min(start, end - minimum), end);
-}
-
 function speechTensor(pcm) {
   return new Tensor('float32', pcm, [1, pcm.length]);
 }
@@ -105,7 +86,7 @@ function bestToken(logits, used) {
 let tokenizer;
 
 async function synthesizeTokens(text, exaggeration, reference, embed, language) {
-  tokenizer ??= new Tokenizer(...await Promise.all([load('tokenizer.json'), load('tokenizer_config.json')]));
+  tokenizer ??= new Tokenizer(await load('tokenizer.json'), {});
   const hangul = text.replace(/[가-힣]/g, syllable => syllable.normalize('NFD'));
   // The JavaScript tokenizer does not resolve the ONNX template's special-token aliases.
   const textIds = tokenizer.encode(`[ko]${hangul}`, { add_special_tokens: false }).ids;
@@ -180,16 +161,12 @@ async function decode(decoder, reference, tokens) {
   }
 }
 
-function sentences(text) {
-  return text.match(/[^.!?。！？\n]{1,80}(?:[.!?。！？]+|(?=\n|$))?|[.!?。！？]+/g)
-    ?.map(part => part.trim()).filter(Boolean) ?? [];
-}
-
 async function generate({ mode, reference, source, text, exaggeration }) {
+  const cleanReference = voiceReference(reference, sampleRate);
   const encoder = await session('speech_encoder', '화자 분석');
   const decoder = await session('conditional_decoder', '음성 생성');
   postStatus('기준 음성을 분석하는 중입니다…');
-  const refAudio = speechTensor(withoutEdgeSilence(reference));
+  const refAudio = speechTensor(cleanReference);
   const speaker = await encoder.run({ audio_values: refAudio });
   refAudio.dispose();
   const clips = [];
@@ -197,24 +174,26 @@ async function generate({ mode, reference, source, text, exaggeration }) {
     if (mode === 'tts') {
       const embed = await session('embed_tokens', '문장 분석');
       const language = await session('language_model', '한국어 합성');
-      const chunks = sentences(text);
+      const chunks = speechGroups(text);
       for (const [index, chunk] of chunks.entries()) {
         postStatus(`텍스트 읽는 중 · ${index + 1}/${chunks.length}`);
-        const tokens = await synthesizeTokens(chunk, exaggeration, speaker, embed, language);
-        if (index) clips.push(new Float32Array(sampleRate * 0.15));
-        clips.push(await decode(decoder, speaker, tokens));
+        const tokens = await synthesizeTokens(chunk.text, exaggeration, speaker, embed, language);
+        const audio = await decode(decoder, speaker, tokens);
+        const hasNext = index + 1 < chunks.length;
+        clips.push(fadeEdges(audio, sampleRate, index > 0, hasNext));
+        if (hasNext) clips.push(new Float32Array(Math.round(sampleRate * chunk.pause)));
       }
     } else {
-      const chunks = Math.ceil(source.length / (sampleRate * 8));
+      const cuts = quietCuts(source, sampleRate);
+      const chunks = cuts.length - 1;
       for (let index = 0; index < chunks; index += 1) {
         postStatus(`발화 변환 중 · ${index + 1}/${chunks}`);
-        const start = Math.floor(index * source.length / chunks);
-        const end = Math.floor((index + 1) * source.length / chunks);
-        const input = speechTensor(source.subarray(start, end));
+        const input = speechTensor(source.subarray(cuts[index], cuts[index + 1]));
         const sourceVoice = await encoder.run({ audio_values: input });
         input.dispose();
         try {
-          clips.push(await decode(decoder, speaker, sourceVoice.audio_tokens.data));
+          const audio = await decode(decoder, speaker, sourceVoice.audio_tokens.data);
+          clips.push(fadeEdges(audio, sampleRate, index > 0, index + 1 < chunks));
         } finally {
           Object.values(sourceVoice).forEach(tensor => tensor.dispose());
         }

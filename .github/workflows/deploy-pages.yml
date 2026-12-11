@@ -21,11 +21,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: 한국어 발화 전처리 검사
+        run: node --test pages/quality.test.mjs
+
       - name: 브라우저 모델과 웹 파일 빌드
         run: |
           npm install --prefix "$RUNNER_TEMP/voice-web" --no-audit --no-fund --no-package-lock --ignore-scripts \
             onnxruntime-web@1.31.1 @huggingface/tokenizers@0.2.0 @breezystack/lamejs@1.2.7 soundtouchjs@0.3.0
-          python3 pages/build.py "$RUNNER_TEMP/site" "$RUNNER_TEMP/voice-web/node_modules"
+          python3 -m venv "$RUNNER_TEMP/voice-python"
+          "$RUNNER_TEMP/voice-python/bin/python" -m pip install --disable-pip-version-check \
+            numpy==1.26.4 onnx==1.23.2 onnx-ir==0.2.1 onnxruntime==1.32.0
+          "$RUNNER_TEMP/voice-python/bin/python" pages/build.py "$RUNNER_TEMP/site" "$RUNNER_TEMP/voice-web/node_modules"
 
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
         with:

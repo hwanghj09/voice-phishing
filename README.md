@@ -19,9 +19,11 @@ python3 -m venv .venv
 
 ## GitHub Pages 배포
 
-`main`에 푸시하면 GitHub Actions가 웹 화면과 [양자화한 Chatterbox ONNX 모델](https://huggingface.co/ipsilondev/chatterbox-multilingual-ONNX-q4)을 [GitHub Pages](https://hwanghj09.github.io/voice-phishing/)에 배포합니다. 음성 녹음, 텍스트 읽기, 음성 변환, MP3 인코딩은 방문자 브라우저에서 실행합니다. 앱이 음성이나 텍스트를 서버에 보내지 않습니다.
+`main`에 푸시하면 GitHub Actions가 웹 화면과 [Chatterbox 다국어 V3 기반 ONNX 모델](https://huggingface.co/Masterx/chatterbox-multilingual-v3-ONNX)을 [GitHub Pages](https://hwanghj09.github.io/voice-phishing/)에 배포합니다. Actions에서 음성 인코더와 디코더를 4비트로 양자화해 Pages 용량에 맞춥니다. 음성 녹음, 텍스트 읽기, 음성 변환, MP3 인코딩은 브라우저에서 실행하며 입력 음성과 텍스트는 서버로 보내지 않습니다.
 
 처음 생성할 때는 음성 변환에 약 406 MB, 텍스트 읽기에 약 828 MB의 모델을 받습니다. 처리 시간과 재사용 여부는 브라우저와 메모리, 브라우저 캐시에 따라 달라집니다. Pages 버전은 가중치와 추론 방식이 로컬 Python 버전과 달라 결과에 차이가 있을 수 있습니다.
+
+Pages의 텍스트 읽기는 숫자, 날짜, 시각을 한국어 읽기로 바꾸고 문장과 문단의 쉼을 반영합니다. 기준 음성이 길면 말소리의 에너지가 분명한 최대 10초를 선택합니다. 음성 변환에서 긴 발화는 조용한 지점에서 나누어 연결합니다.
 
 ## 사용
 
