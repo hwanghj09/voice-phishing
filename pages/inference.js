@@ -12,7 +12,7 @@ const speechStop = 6562;
 const emotionToken = 6563;
 const modelPromises = new Map();
 const modelRoot = new URL('./models/', import.meta.url);
-env.wasm.numThreads = 1;
+env.wasm.numThreads = self.crossOriginIsolated ? Math.min(4, navigator.hardwareConcurrency || 1) : 1;
 env.wasm.wasmPaths = {
   mjs: new URL('./vendor/ort-wasm-simd-threaded.js', import.meta.url).href,
   wasm: new URL('./vendor/ort-wasm-simd-threaded.wasm', import.meta.url).href,
@@ -34,11 +34,13 @@ async function session(name, label) {
       const { size, parts } = manifest[name];
       const weights = new Uint8Array(size);
       let offset = 0;
-      for (const part of parts) {
+      for (let index = 0; index < parts.length; index += 2) {
         postStatus(`${label} 모델 불러오는 중 · ${Math.floor(offset * 100 / size)}%`);
-        const bytes = new Uint8Array(await load(part, 'arrayBuffer'));
-        weights.set(bytes, offset);
-        offset += bytes.length;
+        const buffers = await Promise.all(parts.slice(index, index + 2).map(part => load(part, 'arrayBuffer')));
+        for (const buffer of buffers) {
+          weights.set(new Uint8Array(buffer), offset);
+          offset += buffer.byteLength;
+        }
       }
       if (offset !== size) throw new Error('모델 파일을 모두 받지 못했습니다.');
       postStatus(`${label} 모델 준비 중…`);
@@ -161,46 +163,59 @@ async function decode(decoder, reference, tokens) {
   }
 }
 
-async function generate({ mode, reference, source, text, exaggeration }) {
-  const cleanReference = voiceReference(reference, sampleRate);
+function disposeVoice(voice) {
+  Object.values(voice).forEach(tensor => tensor.dispose());
+}
+
+async function encodeVoice(encoder, samples) {
+  const input = speechTensor(samples);
+  try {
+    return await encoder.run({ audio_values: input });
+  } finally {
+    input.dispose();
+  }
+}
+
+let referenceVoice;
+
+async function generate({ mode, reference, source, text, exaggeration }, referenceKey) {
+  const reuseReference = referenceVoice?.key === referenceKey;
+  const cleanReference = reuseReference ? null : voiceReference(reference, sampleRate);
   const encoder = await session('speech_encoder', '화자 분석');
   const decoder = await session('conditional_decoder', '음성 생성');
-  postStatus('기준 음성을 분석하는 중입니다…');
-  const refAudio = speechTensor(cleanReference);
-  const speaker = await encoder.run({ audio_values: refAudio });
-  refAudio.dispose();
+  if (!reuseReference) {
+    postStatus('기준 음성을 분석하는 중입니다…');
+    const speaker = await encodeVoice(encoder, cleanReference);
+    if (referenceVoice) disposeVoice(referenceVoice.speaker);
+    referenceVoice = { key: referenceKey, speaker };
+  }
+  const { speaker } = referenceVoice;
   const clips = [];
-  try {
-    if (mode === 'tts') {
-      const embed = await session('embed_tokens', '문장 분석');
-      const language = await session('language_model', '한국어 합성');
-      const chunks = speechGroups(text);
-      for (const [index, chunk] of chunks.entries()) {
-        postStatus(`텍스트 읽는 중 · ${index + 1}/${chunks.length}`);
-        const tokens = await synthesizeTokens(chunk.text, exaggeration, speaker, embed, language);
-        const audio = await decode(decoder, speaker, tokens);
-        const hasNext = index + 1 < chunks.length;
-        clips.push(fadeEdges(audio, sampleRate, index > 0, hasNext));
-        if (hasNext) clips.push(new Float32Array(Math.round(sampleRate * chunk.pause)));
-      }
-    } else {
-      const cuts = quietCuts(source, sampleRate);
-      const chunks = cuts.length - 1;
-      for (let index = 0; index < chunks; index += 1) {
-        postStatus(`발화 변환 중 · ${index + 1}/${chunks}`);
-        const input = speechTensor(source.subarray(cuts[index], cuts[index + 1]));
-        const sourceVoice = await encoder.run({ audio_values: input });
-        input.dispose();
-        try {
-          const audio = await decode(decoder, speaker, sourceVoice.audio_tokens.data);
-          clips.push(fadeEdges(audio, sampleRate, index > 0, index + 1 < chunks));
-        } finally {
-          Object.values(sourceVoice).forEach(tensor => tensor.dispose());
-        }
+  if (mode === 'tts') {
+    const embed = await session('embed_tokens', '문장 분석');
+    const language = await session('language_model', '한국어 합성');
+    const chunks = speechGroups(text);
+    for (const [index, chunk] of chunks.entries()) {
+      postStatus(`텍스트 읽는 중 · ${index + 1}/${chunks.length}`);
+      const tokens = await synthesizeTokens(chunk.text, exaggeration, speaker, embed, language);
+      const audio = await decode(decoder, speaker, tokens);
+      const hasNext = index + 1 < chunks.length;
+      clips.push(fadeEdges(audio, sampleRate, index > 0, hasNext));
+      if (hasNext) clips.push(new Float32Array(Math.round(sampleRate * chunk.pause)));
+    }
+  } else {
+    const cuts = quietCuts(source, sampleRate);
+    const chunks = cuts.length - 1;
+    for (let index = 0; index < chunks; index += 1) {
+      postStatus(`발화 변환 중 · ${index + 1}/${chunks}`);
+      const sourceVoice = await encodeVoice(encoder, source.subarray(cuts[index], cuts[index + 1]));
+      try {
+        const audio = await decode(decoder, speaker, sourceVoice.audio_tokens.data);
+        clips.push(fadeEdges(audio, sampleRate, index > 0, index + 1 < chunks));
+      } finally {
+        disposeVoice(sourceVoice);
       }
     }
-  } finally {
-    Object.values(speaker).forEach(tensor => tensor.dispose());
   }
   return concat(clips, Float32Array);
 }
@@ -237,11 +252,25 @@ function encodeMp3(pcm) {
   return concat(parts, Uint8Array);
 }
 
+async function audioKey(samples) {
+  const hash = await crypto.subtle.digest('SHA-256', samples);
+  return btoa(String.fromCharCode(...new Uint8Array(hash)));
+}
+
+let lastGeneration;
+
 self.onmessage = async ({ data }) => {
   try {
-    const pcm = await generate(data);
-    if (!pcm.length || !pcm.every(Number.isFinite)) throw new Error('생성한 오디오가 비어 있거나 손상됐습니다.');
-    const audio = encodeMp3(adjustTempo(pcm, data.mode === 'tts' ? data.speed : 1));
+    const referenceKey = await audioKey(data.reference);
+    const key = data.mode === 'tts'
+      ? JSON.stringify(['tts', referenceKey, data.text, data.exaggeration])
+      : JSON.stringify(['sts', referenceKey, await audioKey(data.source)]);
+    if (lastGeneration?.key !== key) {
+      const pcm = await generate(data, referenceKey);
+      if (!pcm.length || !pcm.every(Number.isFinite)) throw new Error('생성한 오디오가 비어 있거나 손상됐습니다.');
+      lastGeneration = { key, pcm };
+    }
+    const audio = encodeMp3(adjustTempo(lastGeneration.pcm, data.mode === 'tts' ? data.speed : 1));
     self.postMessage({ audio }, [audio.buffer]);
   } catch (error) {
     console.error(error);

@@ -145,11 +145,12 @@ const recorders = [...document.querySelectorAll('[data-recorder]')].map(panel =>
 }));
 let capture;
 let generating = false;
+let preparingBrowser = false;
 let audioUrl;
 
 function updateControls() {
   const isText = form.elements.mode.value === 'tts';
-  controls.forEach(control => { control.disabled = generating || Boolean(capture); });
+  controls.forEach(control => { control.disabled = preparingBrowser || generating || Boolean(capture); });
   document.querySelector('#text-panel').hidden = !isText;
   document.querySelector('#audio-panel').hidden = isText;
   textInput.disabled ||= !isText;
@@ -161,7 +162,7 @@ function updateControls() {
     recorder.input.disabled ||= hidden;
     recorder.input.required = !hidden && !recorder.file;
     recorder.clear.hidden = !recorder.file;
-    recorder.record.disabled = generating || hidden || Boolean(capture && (capture.recorder !== recorder || capture.stopping));
+    recorder.record.disabled = preparingBrowser || generating || hidden || Boolean(capture && (capture.recorder !== recorder || capture.stopping));
     const active = capture?.recorder === recorder;
     const label = active ? (capture.stopping ? '녹음 저장 중' : capture.node ? '녹음 종료' : '마이크 요청 취소')
       : recorder.file ? '다시 녹음' : '녹음 시작';
@@ -329,9 +330,38 @@ window.addEventListener('pagehide', () => {
 form.addEventListener('change', updateControls);
 updateControls();
 
+async function enableBrowserThreads() {
+  const serviceWorker = navigator.serviceWorker;
+  if (crossOriginIsolated || !serviceWorker || serviceWorker.controller || navigator.hardwareConcurrency < 2 || window.top !== window) return;
+
+  preparingBrowser = true;
+  updateControls();
+  const activated = new AbortController();
+  let timer;
+  try {
+    const control = new Promise(resolve => {
+      serviceWorker.addEventListener('controllerchange', () => resolve(true), { once: true, signal: activated.signal });
+      timer = setTimeout(() => resolve(false), 2500);
+    });
+    const registering = serviceWorker.register('./isolate.js').then(() => control);
+    if (await Promise.race([registering, control])) {
+      location.reload();
+      return;
+    }
+  } catch {
+    // If isolation is unavailable, ONNX Runtime can still run in one thread.
+  } finally {
+    activated.abort();
+    clearTimeout(timer);
+  }
+  preparingBrowser = false;
+  updateControls();
+}
+
 if (browserEngine) {
   document.querySelector('#provider').textContent = '브라우저에서 음성을 처리합니다. 첫 생성 시 Chatterbox 다국어 V3 모델을 내려받습니다.';
   document.querySelector('#speech-help').textContent = '시각과 숫자는 한글 읽기로 바꿉니다. 원하는 발음이 있으면 한글로 적어 주세요.';
+  enableBrowserThreads();
 } else fetch('/api/status')
   .then(response => response.json())
   .then(data => {
@@ -347,7 +377,7 @@ if (browserEngine) {
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
-  if (capture || generating) return;
+  if (capture || generating || preparingBrowser) return;
   const payload = new FormData(form);
   for (const recorder of recorders) {
     if (!recorder.input.disabled && recorder.file) payload.set(recorder.input.name, recorder.file);
