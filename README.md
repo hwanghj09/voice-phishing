@@ -1,9 +1,3 @@
----
-title: 보이스 스튜디오
-sdk: docker
-app_port: 7860
----
-
 # 보이스 스튜디오
 
 기준 음성의 음색으로 한국어 문장을 읽거나, 다른 녹음의 발화 내용을 유지하면서 음색을 바꾸는 웹 앱입니다. 모델 다운로드를 마친 뒤에는 브라우저가 앱에 보낸 녹음과 텍스트를 앱이 실행 중인 컴퓨터에서 처리합니다. API 키는 필요하지 않습니다.
@@ -23,22 +17,11 @@ python3 -m venv .venv
 
 모델은 `.models/`에 저장합니다. 특정 Hugging Face 커밋을 재현하려면 `voice_model.py --revision <commit-sha>`를 사용하세요. 설치 시 Cloud 프록시를 사용한다면 `huggingface.co`와 가중치 다운로드 리디렉션을 처리하는 `cas-bridge.xethub.hf.co` 접근이 필요합니다. 모델 파일이 이미 준비된 환경은 서버 실행 단계부터 사용할 수 있습니다.
 
-## Docker 이미지
+## GitHub Pages 배포
 
-GitHub Actions는 `main`에 푸시할 때 웹앱, FFmpeg, 기준 버전의 Chatterbox 가중치를 포함한 CPU 이미지를 빌드합니다. 웹과 모델 상태를 확인한 뒤 `ghcr.io/hwanghj09/voice-phishing`에 커밋 SHA와 `latest` 태그로 발행합니다.
+`main`에 푸시하면 GitHub Actions가 웹 화면과 [양자화한 Chatterbox ONNX 모델](https://huggingface.co/ipsilondev/chatterbox-multilingual-ONNX-q4)을 [GitHub Pages](https://hwanghj09.github.io/voice-phishing/)에 배포합니다. 음성 녹음, 텍스트 읽기, 음성 변환, MP3 인코딩은 방문자 브라우저에서 실행합니다. 앱이 음성이나 텍스트를 서버에 보내지 않습니다.
 
-```sh
-docker run --rm -p 127.0.0.1:7860:7860 ghcr.io/hwanghj09/voice-phishing:latest
-```
-
-패키지 접근 권한이 필요하면 GitHub Container Registry에 먼저 로그인하세요. 외부에서 마이크 녹음을 사용하려면 컨테이너를 HTTPS로 제공하는 호스팅에 배포하세요.
-
-## Hugging Face Spaces 배포
-
-1. Hugging Face에 Docker Space를 만듭니다. Space의 Settings → Trusted Publishers에 GitHub 저장소 `hwanghj09/voice-phishing`, 브랜치 `main`, 워크플로 `deploy-space.yml`을 등록합니다.
-2. GitHub Actions에서 **보이스 스튜디오 웹 배포**를 열고 `space_id`에 `소유자/스페이스이름`을 넣어 실행합니다. 이후 `main`에 푸시할 때 자동 배포하려면 GitHub 저장소의 Actions 변수 `HF_SPACE_ID`에 같은 값을 지정합니다.
-
-Space가 Docker 이미지를 빌드하는 동안 Chatterbox 모델을 받습니다. Space의 직접 접속 주소를 열면 HTTPS에서 마이크 녹음을 사용할 수 있습니다.
+처음 생성할 때는 음성 변환에 약 406 MB, 텍스트 읽기에 약 828 MB의 모델을 받습니다. 처리 시간과 재사용 여부는 브라우저와 메모리, 브라우저 캐시에 따라 달라집니다. Pages 버전은 가중치와 추론 방식이 로컬 Python 버전과 달라 결과에 차이가 있을 수 있습니다.
 
 ## 사용
 

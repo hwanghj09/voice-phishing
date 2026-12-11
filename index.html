@@ -125,6 +125,7 @@ audio{width:100%;margin:4px 0 10px}
 </main>
 <script>
 const form = document.querySelector('#studio');
+const browserEngine = document.documentElement.dataset.engine === 'browser';
 const status = document.querySelector('#status');
 const output = document.querySelector('#output');
 const textInput = form.elements.text;
@@ -260,7 +261,7 @@ async function beginRecording(recorder) {
       session.stream.getTracks().forEach(track => track.stop());
       return;
     }
-    await Promise.all([resumed, session.context.audioWorklet.addModule('/recorder-worklet.js')]);
+    await Promise.all([resumed, session.context.audioWorklet.addModule('./recorder-worklet.js')]);
     if (capture !== session) return;
     const microphone = session.context.createMediaStreamSource(session.stream);
     session.node = new AudioWorkletNode(session.context, 'voice-recorder', {
@@ -328,7 +329,9 @@ window.addEventListener('pagehide', () => {
 form.addEventListener('change', updateControls);
 updateControls();
 
-fetch('/api/status')
+if (browserEngine) {
+  document.querySelector('#provider').textContent = '브라우저에서 음성을 처리합니다. 첫 생성 시 모델을 내려받습니다.';
+} else fetch('/api/status')
   .then(response => response.json())
   .then(data => {
     const labels = {tts: '텍스트 읽기', sts: '음성 변환'};
@@ -362,14 +365,22 @@ form.addEventListener('submit', async event => {
   generating = true;
   updateControls();
   form.setAttribute('aria-busy', 'true');
-  status.textContent = '로컬 모델로 생성 중입니다. CPU에서는 시간이 걸릴 수 있습니다…';
+  status.textContent = browserEngine ? '브라우저 음성 엔진을 준비하는 중입니다…'
+    : '로컬 모델로 생성 중입니다. CPU에서는 시간이 걸릴 수 있습니다…';
   try {
-    const response = await fetch('/api/generate', { method: 'POST', body: payload });
-    if (!response.ok) {
-      const problem = await response.json().catch(() => ({}));
-      throw new Error(typeof problem.detail === 'string' ? problem.detail : '입력 항목을 확인하고 다시 시도해 주세요.');
+    let audio;
+    if (browserEngine) {
+      const { generateInBrowser } = await import('./engine.js');
+      audio = await generateInBrowser(payload, message => { status.textContent = message; });
+    } else {
+      const response = await fetch('/api/generate', { method: 'POST', body: payload });
+      if (!response.ok) {
+        const problem = await response.json().catch(() => ({}));
+        throw new Error(typeof problem.detail === 'string' ? problem.detail : '입력 항목을 확인하고 다시 시도해 주세요.');
+      }
+      audio = await response.blob();
     }
-    audioUrl = URL.createObjectURL(await response.blob());
+    audioUrl = URL.createObjectURL(audio);
     player.src = audioUrl;
     output.querySelector('a').href = audioUrl;
     output.hidden = false;
