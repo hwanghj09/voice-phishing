@@ -35,6 +35,11 @@ async def index():
     return FileResponse(Path(__file__).with_name("index.html"))
 
 
+@app.get("/recorder-worklet.js")
+async def recorder_worklet():
+    return FileResponse(Path(__file__).with_name("recorder-worklet.js"), media_type="text/javascript")
+
+
 @app.get("/api/status")
 async def status():
     return {"models": {mode: voice_model.available(mode) for mode in voice_model.MODE_FILES}}
@@ -60,6 +65,8 @@ async def generate(
     reference: UploadFile = File(),
     text: str = Form(""),
     source: UploadFile | None = File(None),
+    exaggeration: float = Form(0.5, ge=0.3, le=0.7),
+    speed: float = Form(1.0, ge=0.85, le=1.15),
 ):
     if not consent:
         raise HTTPException(422, "모든 화자의 사용 동의를 확인해 주세요.")
@@ -75,7 +82,8 @@ async def generate(
     try:
         async with generation_slot:
             generated = await asyncio.to_thread(
-                voice_model.generate, mode, reference_part, text, source_part
+                voice_model.generate, mode, reference_part, text, source_part,
+                exaggeration=exaggeration, speed=speed,
             )
     except voice_model.InvalidAudio as exc:
         raise HTTPException(422, str(exc)) from exc

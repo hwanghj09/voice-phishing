@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import wave
@@ -50,7 +51,28 @@ def run_ffmpeg(arguments, payload):
     ).stdout
 
 
-def decode_audio(audio, destination, minimum_seconds):
+def trim_reference_edges(pcm, minimum_seconds):
+    """Keep quiet lead-in around speech and preserve the minimum model input."""
+    frame_samples = UPLOAD_RATE // 50
+    frame_bytes = frame_samples * 2
+    audible_frames = []
+    for offset in range(0, len(pcm), frame_bytes):
+        frame = pcm[offset:offset + frame_bytes]
+        energy = sum(sample * sample for (sample,) in struct.iter_unpack("<h", frame))
+        if energy >= 64 ** 2 * (len(frame) // 2):
+            audible_frames.append(offset)
+    if not audible_frames:
+        return pcm
+
+    padding = 8 * frame_bytes
+    minimum_bytes = round(minimum_seconds * UPLOAD_RATE) * 2
+    start = max(0, audible_frames[0] - padding)
+    end = min(len(pcm), max(audible_frames[-1] + frame_bytes + padding, start + minimum_bytes))
+    start = min(start, end - minimum_bytes)
+    return pcm[start:end]
+
+
+def decode_audio(audio, destination, minimum_seconds, *, trim_reference=False):
     format_name, contents = audio
     try:
         pcm = run_ffmpeg(
@@ -66,6 +88,8 @@ def decode_audio(audio, destination, minimum_seconds):
     duration = len(pcm) / (2 * UPLOAD_RATE)
     if not minimum_seconds <= duration <= MAX_SECONDS:
         raise InvalidAudio(f"오디오 길이는 {minimum_seconds:g}~{MAX_SECONDS}초여야 합니다.")
+    if trim_reference:
+        pcm = trim_reference_edges(pcm, minimum_seconds)
     with wave.open(str(destination), "wb") as output:
         output.setparams((1, 2, UPLOAD_RATE, 0, "NONE", "not compressed"))
         output.writeframes(pcm)
@@ -106,13 +130,13 @@ def load_model(mode):
     return model_class.from_local(MODEL_DIR, device)
 
 
-def generate(mode, reference, text, source):
+def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0):
     if not available(mode):
         raise ModelUnavailable("이 모드에 필요한 로컬 모델 파일 또는 FFmpeg가 준비되지 않았습니다.")
 
     with TemporaryDirectory(prefix="voice-studio-") as work:
         reference_path = Path(work) / "reference.wav"
-        decode_audio(reference, reference_path, minimum_seconds=3)
+        decode_audio(reference, reference_path, minimum_seconds=3, trim_reference=True)
         if source is not None:
             source_path = Path(work) / "source.wav"
             decode_audio(source, source_path, minimum_seconds=0.5)
@@ -124,8 +148,11 @@ def generate(mode, reference, text, source):
         with torch.inference_mode():
             if mode == "tts":
                 try:
-                    model.prepare_conditionals(str(reference_path))
-                    clips = [model.generate(chunk, language_id="ko") for chunk in text_chunks(text)]
+                    model.prepare_conditionals(str(reference_path), exaggeration=exaggeration)
+                    clips = [
+                        model.generate(chunk, language_id="ko", exaggeration=exaggeration)
+                        for chunk in text_chunks(text)
+                    ]
                     pause = clips[0].new_zeros((1, int(model.sr * 0.15)))
                     waveform = torch.cat(
                         [clips[0], *(item for clip in clips[1:] for item in (pause, clip))],
@@ -143,10 +170,10 @@ def generate(mode, reference, text, source):
             raise RuntimeError("Model returned invalid audio")
         wav = BytesIO()
         torchaudio.save(wav, waveform.clamp(-1, 1), model.sr, format="wav")
-        return run_ffmpeg(
-            ["-protocol_whitelist", "pipe", "-f", "wav", "-i", "pipe:0", "-f", "mp3", "pipe:1"],
-            wav.getvalue(),
-        )
+        arguments = ["-protocol_whitelist", "pipe", "-f", "wav", "-i", "pipe:0"]
+        if mode == "tts" and speed != 1.0:
+            arguments.extend(["-af", f"atempo={speed:g}"])
+        return run_ffmpeg([*arguments, "-f", "mp3", "pipe:1"], wav.getvalue())
 
 
 def download(revision):
