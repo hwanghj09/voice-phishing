@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>보이스 스튜디오</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#111316;color:#f4f5f1;--muted:#b5b9b1;--line:#3a403e;--lime:#d6fc6d}
+*{box-sizing:border-box}
+body{margin:0}
+main{width:min(860px,calc(100% - 36px));margin:56px auto}
+header{margin:0 0 28px}
+h1{font-size:clamp(2rem,6vw,3.3rem);margin:0;letter-spacing:-.055em}
+h2{font-size:1.12rem;margin:0 0 10px}
+p{margin:8px 0 0;color:var(--muted);line-height:1.55}
+.grid{display:grid;grid-template-columns:1fr 1.15fr;gap:16px}
+.card{background:#1b1e21;border:1px solid var(--line);border-radius:18px;padding:22px;min-width:0}
+input,button,textarea{font:inherit}
+input[type=file]{display:block;margin-top:14px;width:100%;font-size:.9rem}
+input::file-selector-button{margin-right:10px;padding:8px 12px;background:#303634;color:inherit;border:1px solid var(--line);border-radius:8px;cursor:pointer}
+fieldset{margin:0 0 16px;padding:0;border:0;display:flex;flex-wrap:wrap;gap:10px}
+legend{margin-bottom:10px;font-weight:650}
+.mode{padding:8px 10px;border:1px solid var(--line);border-radius:8px;display:inline-flex;align-items:center;gap:5px;font-size:.88rem;cursor:pointer}
+.mode:has(input:checked){border-color:var(--lime);color:var(--lime)}
+input[type=radio],input[type=checkbox]{accent-color:var(--lime)}
+textarea{display:block;width:100%;margin-top:8px;resize:vertical;padding:12px;border:1px solid var(--line);border-radius:10px;background:#131618;color:inherit}
+.consent{display:flex;align-items:baseline;gap:9px;color:var(--muted);font-size:.9rem;line-height:1.55;margin:20px 0}
+button{background:var(--lime);color:#192007;font-weight:750;padding:12px 20px;border:0;border-radius:10px;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+a{color:var(--lime)}
+#output{margin-top:20px}
+audio{width:100%;margin:4px 0 10px}
+#provider,#status{font-size:.9rem}
+:focus-visible{outline:2px solid var(--lime);outline-offset:3px}
+@media(max-width:650px){main{margin:30px auto}.grid{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>보이스 스튜디오</h1>
+<p>기준 음성을 골라 새 문장을 읽게 하거나 기존 발화의 음색을 바꿔 보세요.</p>
+<p id="provider" role="status"></p>
+</header>
+<form id="studio">
+<div class="grid">
+<section class="card" aria-labelledby="reference-title">
+<h2 id="reference-title"><label for="reference">기준 음성</label></h2>
+<p id="reference-help">배경 소음이 적고 한 사람만 말하는 녹음을 선택하세요. WAV 또는 MP3, 3~30초, 최대 10 MB.</p>
+<input id="reference" name="reference" type="file" accept=".wav,.mp3" aria-describedby="reference-help" required>
+</section>
+<section class="card">
+<fieldset>
+<legend>생성 방식</legend>
+<label class="mode"><input type="radio" name="mode" value="tts" checked> 텍스트 읽기</label>
+<label class="mode"><input type="radio" name="mode" value="sts"> 음성 변환</label>
+</fieldset>
+<div id="text-panel">
+<label for="text">읽을 텍스트</label>
+<textarea id="text" name="text" rows="4" maxlength="2000" required placeholder="읽을 문장을 입력하세요"></textarea>
+</div>
+<div id="audio-panel" hidden>
+<label for="source">변환할 발화</label>
+<p id="source-help">WAV 또는 MP3, 0.5~30초, 최대 10 MB.</p>
+<input id="source" name="source" type="file" accept=".wav,.mp3" aria-describedby="source-help" disabled>
+</div>
+</section>
+</div>
+<label class="consent"><input type="checkbox" name="consent" value="true" required>모든 화자에게 이 녹음과 음색을 사용하는 데 동의를 받았습니다.</label>
+<button type="submit">음성 생성</button>
+<p id="status" role="status"></p>
+</form>
+<section class="card" id="output" hidden>
+<h2>생성한 음성</h2>
+<audio controls aria-label="생성한 음성 재생"></audio>
+<a download="generated-voice.mp3">MP3 다운로드</a>
+</section>
+</main>
+<script>
+const form = document.querySelector('#studio');
+const button = form.querySelector('button');
+const status = document.querySelector('#status');
+const output = document.querySelector('#output');
+const textInput = form.elements.text;
+const source = form.elements.source;
+const controls = [...form.elements];
+let audioUrl;
+
+function updateMode() {
+  const isText = form.elements.mode.value === 'tts';
+  document.querySelector('#text-panel').hidden = !isText;
+  document.querySelector('#audio-panel').hidden = isText;
+  textInput.disabled = !isText;
+  textInput.required = isText;
+  source.disabled = isText;
+  source.required = !isText;
+}
+form.addEventListener('change', updateMode);
+updateMode();
+
+fetch('/api/status')
+  .then(response => response.json())
+  .then(data => {
+    const labels = {tts: '텍스트 읽기', sts: '음성 변환'};
+    const missing = Object.keys(labels).filter(mode => !data.models[mode]).map(mode => labels[mode]);
+    document.querySelector('#provider').textContent = missing.length
+      ? `로컬 모델 설치 필요 · ${missing.join(', ')}`
+      : 'Chatterbox 로컬 모델 사용 가능';
+  })
+  .catch(() => {
+    document.querySelector('#provider').textContent = '로컬 모델 상태를 확인할 수 없습니다.';
+  });
+
+form.addEventListener('submit', async event => {
+  event.preventDefault();
+  const payload = new FormData(form);
+  const oversized = [...payload.values()].some(value => value instanceof File && value.size > 10 * 1024 * 1024);
+  if (oversized) {
+    status.textContent = '파일당 최대 10 MB까지 업로드할 수 있습니다.';
+    return;
+  }
+  output.hidden = true;
+  const player = output.querySelector('audio');
+  player.pause();
+  player.removeAttribute('src');
+  player.load();
+  if (audioUrl) URL.revokeObjectURL(audioUrl);
+  controls.forEach(control => { control.disabled = true; });
+  form.setAttribute('aria-busy', 'true');
+  status.textContent = '로컬 모델로 생성 중입니다. CPU에서는 시간이 걸릴 수 있습니다…';
+  try {
+    const response = await fetch('/api/generate', { method: 'POST', body: payload });
+    if (!response.ok) {
+      const problem = await response.json().catch(() => ({}));
+      throw new Error(typeof problem.detail === 'string' ? problem.detail : '입력 항목을 확인하고 다시 시도해 주세요.');
+    }
+    audioUrl = URL.createObjectURL(await response.blob());
+    player.src = audioUrl;
+    output.querySelector('a').href = audioUrl;
+    output.hidden = false;
+    status.textContent = '음성이 생성되었습니다.';
+  } catch (error) {
+    status.textContent = error.message || '음성 생성에 실패했습니다.';
+  } finally {
+    form.removeAttribute('aria-busy');
+    controls.forEach(control => { control.disabled = false; });
+    updateMode();
+  }
+});
+</script>
+</body>
+</html>
