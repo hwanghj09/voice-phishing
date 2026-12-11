@@ -1,0 +1,50 @@
+name: 보이스 스튜디오 웹 배포
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      space_id:
+        description: 'Hugging Face Docker Space (소유자/스페이스이름)'
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voice-studio-space-${{ inputs.space_id || vars.HF_SPACE_ID || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main' && (inputs.space_id != '' || vars.HF_SPACE_ID != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      HF_SPACE_ID: ${{ inputs.space_id || vars.HF_SPACE_ID }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Docker Space에 앱 동기화
+        run: |
+          set -euo pipefail
+          if [[ ! "$HF_SPACE_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo '::error::Space ID는 소유자/스페이스이름 형식이어야 합니다.'
+            exit 1
+          fi
+
+          python -m venv "$RUNNER_TEMP/hf-cli"
+          "$RUNNER_TEMP/hf-cli/bin/python" -m pip install --disable-pip-version-check huggingface-hub==1.33.0
+          stage="$(mktemp -d)"
+          git archive HEAD -- .dockerignore Dockerfile README.md app.py index.html recorder-worklet.js requirements.txt voice_model.py | tar -x -C "$stage"
+
+          HF_OIDC_RESOURCE="spaces/$HF_SPACE_ID" "$RUNNER_TEMP/hf-cli/bin/hf" upload \
+            "$HF_SPACE_ID" "$stage" . --repo-type space --commit-message "Deploy $GITHUB_SHA"
+          printf 'Hugging Face Space: https://huggingface.co/spaces/%s\n' "$HF_SPACE_ID" >> "$GITHUB_STEP_SUMMARY"

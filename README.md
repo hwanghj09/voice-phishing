@@ -1,3 +1,9 @@
+---
+title: 보이스 스튜디오
+sdk: docker
+app_port: 7860
+---
+
 # 보이스 스튜디오
 
 기준 음성의 음색으로 한국어 문장을 읽거나, 다른 녹음의 발화 내용을 유지하면서 음색을 바꾸는 웹 앱입니다. 모델 다운로드를 마친 뒤에는 브라우저가 앱에 보낸 녹음과 텍스트를 앱이 실행 중인 컴퓨터에서 처리합니다. API 키는 필요하지 않습니다.
@@ -26,6 +32,13 @@ docker run --rm -p 127.0.0.1:7860:7860 ghcr.io/hwanghj09/voice-phishing:latest
 ```
 
 패키지 접근 권한이 필요하면 GitHub Container Registry에 먼저 로그인하세요. 외부에서 마이크 녹음을 사용하려면 컨테이너를 HTTPS로 제공하는 호스팅에 배포하세요.
+
+## Hugging Face Spaces 배포
+
+1. Hugging Face에 Docker Space를 만듭니다. Space의 Settings → Trusted Publishers에 GitHub 저장소 `hwanghj09/voice-phishing`, 브랜치 `main`, 워크플로 `deploy-space.yml`을 등록합니다.
+2. GitHub Actions에서 **보이스 스튜디오 웹 배포**를 열고 `space_id`에 `소유자/스페이스이름`을 넣어 실행합니다. 이후 `main`에 푸시할 때 자동 배포하려면 GitHub 저장소의 Actions 변수 `HF_SPACE_ID`에 같은 값을 지정합니다.
+
+Space가 Docker 이미지를 빌드하는 동안 Chatterbox 모델을 받습니다. Space의 직접 접속 주소를 열면 HTTPS에서 마이크 녹음을 사용할 수 있습니다.
 
 ## 사용
 
