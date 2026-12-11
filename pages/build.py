@@ -50,10 +50,16 @@ def build(output, node_modules, model_source):
     vendor = output / "vendor"
     models.mkdir(parents=True, exist_ok=True)
     vendor.mkdir(exist_ok=True)
+    engine = (ROOT / "pages/engine.js").read_text(encoding="utf-8")
+    inference = (ROOT / "pages/inference.js").read_bytes()
+    version = hashlib.sha256(engine.encode("utf-8") + inference).hexdigest()[:12]
     html = (ROOT / "index.html").read_text(encoding="utf-8")
-    (output / "index.html").write_text(html.replace('<html lang="ko">', '<html lang="ko" data-engine="browser">', 1), encoding="utf-8")
-    for asset in (ROOT / "recorder-worklet.js", ROOT / "pages/engine.js", ROOT / "pages/inference.js"):
-        shutil.copyfile(asset, output / asset.name)
+    html = html.replace('<html lang="ko">', '<html lang="ko" data-engine="browser">', 1)
+    html = html.replace("import('./engine.js')", f"import('./engine-{version}.js')", 1)
+    (output / "index.html").write_text(html, encoding="utf-8")
+    (output / f"engine-{version}.js").write_text(engine.replace("./inference.js", f"./inference-{version}.js", 1), encoding="utf-8")
+    (output / f"inference-{version}.js").write_bytes(inference)
+    shutil.copyfile(ROOT / "recorder-worklet.js", output / "recorder-worklet.js")
 
     browser_files = {
         "onnxruntime-web": ["dist/ort.wasm.min.mjs", "dist/ort-wasm-simd-threaded.mjs", "dist/ort-wasm-simd-threaded.wasm"],

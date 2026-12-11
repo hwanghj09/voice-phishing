@@ -4,8 +4,11 @@ import { Mp3Encoder } from './vendor/lamejs.js';
 import { SimpleFilter, SoundTouch } from './vendor/soundtouch.js';
 
 const sampleRate = 24000;
+const textStart = 255;
+const textStop = 0;
 const speechStart = 6561;
 const speechStop = 6562;
+const emotionToken = 6563;
 const modelPromises = new Map();
 const modelRoot = new URL('./models/', import.meta.url);
 env.wasm.numThreads = 1;
@@ -104,8 +107,10 @@ let tokenizer;
 async function synthesizeTokens(text, exaggeration, reference, embed, language) {
   tokenizer ??= new Tokenizer(...await Promise.all([load('tokenizer.json'), load('tokenizer_config.json')]));
   const hangul = text.replace(/[가-힣]/g, syllable => syllable.normalize('NFD'));
-  const ids = tokenizer.encode(`[ko]${hangul}`).ids;
-  if (ids.length < 4) throw new Error('읽을 문장을 확인해 주세요.');
+  // The JavaScript tokenizer does not resolve the ONNX template's special-token aliases.
+  const textIds = tokenizer.encode(`[ko]${hangul}`, { add_special_tokens: false }).ids;
+  if (textIds.length < 2) throw new Error('읽을 문장을 확인해 주세요.');
+  const ids = [emotionToken, textStart, ...textIds, textStop, speechStart, speechStart];
   let tokenInputs = tokenTensor(ids);
   let positions = tokenTensor(ids.map((id, index) => id >= speechStart ? 0 : index - 1));
   const strength = new Tensor('float32', [exaggeration], [1]);
@@ -145,6 +150,7 @@ async function synthesizeTokens(text, exaggeration, reference, embed, language) 
       used.add(token);
       tokenInputs = tokenTensor([token]);
       positions = tokenTensor([step + 1]);
+      if ((step + 1) % 25 === 0) postStatus(`문장을 음성으로 읽는 중 · ${(step + 1) / 25}초 분량 생성`);
     }
   } finally {
     tokenInputs.dispose();
