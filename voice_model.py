@@ -170,7 +170,10 @@ def decode_audio(audio, destination, minimum_seconds, *, trim_reference=False):
         pcm, *sections = reference_clips(pcm, minimum_seconds)
     with wave.open(str(destination), "wb") as output:
         output.setparams((1, 2, UPLOAD_RATE, 0, "NONE", "not compressed"))
-        output.writeframes(pcm)
+        # A complete 40 ms token covers two 20 ms mel frames. Pad the file
+        # used for inference, retaining the original samples for analysis.
+        token_bytes = 2 * (UPLOAD_RATE // 25)
+        output.writeframes(pcm + bytes(-len(pcm) % token_bytes))
     return pcm, sections, gain
 
 
@@ -476,7 +479,10 @@ def load_model(mode):
             cpu_count = len(os.sched_getaffinity(0))
         torch.set_num_threads(min(4, cpu_count))
     model_class = {"tts": ChatterboxMultilingualTTS, "sts": ChatterboxVC}[mode]
-    return model_class.from_local(MODEL_DIR, device)
+    model = model_class.from_local(MODEL_DIR, device)
+    if mode == "sts":
+        model.s3gen.flow.decoder.inference_cfg_rate = 0.9
+    return model
 
 
 def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0, strength="auto"):
@@ -488,7 +494,7 @@ def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0, stre
         prompt, sections, _ = decode_audio(reference, reference_path, minimum_seconds=3, trim_reference=True)
         if mode == "sts":
             source_path = Path(work) / "source.wav"
-            _, _, source_gain = decode_audio(source, source_path, minimum_seconds=0.5)
+            source_pcm, _, source_gain = decode_audio(source, source_path, minimum_seconds=0.5)
 
         model = load_model(mode)
         import numpy as np
@@ -525,8 +531,10 @@ def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0, stre
                     model.set_target_voice(str(reference_path))
                     if sections:
                         enrich_speaker(model, mode, sections, len(samples))
+                    converted = model.generate(str(source_path))
+                    source_length = round(len(source_pcm) * model.sr / (2 * UPLOAD_RATE))
                     waveform = conversion_output(
-                        model, model.generate(str(source_path)), samples, tone, source_gain, strength,
+                        model, converted[:, :source_length], samples, tone, source_gain, strength,
                     )
                 finally:
                     model.ref_dict = None

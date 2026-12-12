@@ -85,7 +85,8 @@ def build_model(name, spec, destination, model_source):
             optimize_decoder(combined)
         with combined.open("rb") as model:
             while data := model.read(PART_BYTES):
-                part = f"{name}-{len(parts):02d}.bin"
+                prefix = "guided-decoder" if name == "conditional_decoder" else name
+                part = f"{prefix}-{len(parts):02d}.bin"
                 (destination / part).write_bytes(data)
                 size += len(data)
                 parts.append(part)
@@ -158,7 +159,7 @@ def build(output, node_modules, model_source):
             for name, spec in MODELS.items()
         }
         manifest = {name: future.result() for name, future in builds.items()}
-    (models / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    (models / "manifest-guided.json").write_text(json.dumps(manifest), encoding="utf-8")
     site_bytes = sum(path.stat().st_size for path in output.rglob("*") if path.is_file())
     if site_bytes >= 1_000_000_000:
         raise ValueError(f"Site exceeds the GitHub Pages limit: {site_bytes:,} bytes")

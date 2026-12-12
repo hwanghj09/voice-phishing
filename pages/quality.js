@@ -274,6 +274,16 @@ export function decoderPrompts(samples, rate) {
   return samples.length <= 6 * rate ? [samples] : selectClips(samples, rate, 6, 'prompts');
 }
 
+// Each S3 token spans two mel frames (40 ms). Pad only the encoder input
+// so the two representations agree even when an utterance ends mid-frame.
+export function completeTokenFrames(samples, rate) {
+  const size = Math.round(rate / 25);
+  if (samples.length % size === 0) return samples;
+  const padded = new Float32Array(Math.ceil(samples.length / size) * size);
+  padded.set(samples);
+  return padded;
+}
+
 export async function representativePrompt(candidates, score) {
   let best = candidates[0];
   if (candidates.length === 1) return best;

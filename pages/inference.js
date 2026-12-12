@@ -4,7 +4,8 @@ import { Mp3Encoder } from './vendor/lamejs.js';
 import { SimpleFilter, SoundTouch } from './vendor/soundtouch.js';
 import { Rnnoise } from './vendor/rnnoise.js';
 import {
-  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, decoderPrompts, edgeSilence, fadeEdges, matchTone,
+  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, completeTokenFrames, decoderPrompts,
+  edgeSilence, fadeEdges, matchTone,
   pauseLength, peakScale, pitchProfile, pitchShift, poolSpeakers, preservesPitch, quietCuts,
   referenceClips, representativePrompt, speakerSimilarity, speechGroups, voiceProfile,
 } from './quality.js';
@@ -35,7 +36,7 @@ let manifest;
 async function session(name, label) {
   if (!modelPromises.has(name)) {
     const pending = (async () => {
-      manifest ??= await load('manifest.json');
+      manifest ??= await load('manifest-guided.json');
       const { size, parts } = manifest[name];
       const weights = new Uint8Array(size);
       let offset = 0;
@@ -151,19 +152,24 @@ async function synthesizeTokens(text, exaggeration, reference, embed, language) 
   return result;
 }
 
-async function decode(decoder, reference, tokens, tone) {
+async function decode(decoder, reference, tokens, tone, { sourceLength, guidance }) {
   const data = concat([reference.audio_tokens.data, tokens], BigInt64Array);
   const speechTokens = new Tensor('int64', data, [1, data.length]);
+  const scale = new Tensor('float32', [guidance], []);
   try {
     const { waveform } = await decoder.run({
       speech_tokens: speechTokens,
+      guidance: scale,
       speaker_embeddings: reference.speaker_embeddings,
       speaker_features: reference.speaker_features,
     });
-    const pcm = waveform.data.slice(0, Math.max(1, waveform.data.length - 960));
+    // Only text generation has a trailing padding token. Converted speech
+    // uses the exact pre-padding source length, including its last consonant.
+    const pcm = waveform.data.slice(0, sourceLength ?? Math.max(1, waveform.data.length - 960));
     waveform.dispose();
     return matchTone(pcm, sampleRate, tone);
   } finally {
+    scale.dispose();
     speechTokens.dispose();
   }
 }
@@ -172,13 +178,30 @@ function disposeVoice(voice) {
   Object.values(voice).forEach(tensor => tensor.dispose());
 }
 
-async function encodeVoice(encoder, samples, prompt = samples) {
+async function encodeVoice(encoder, samples, prompt) {
   // The decoder uses a six-second prompt. The two speaker encoders can
   // analyze the full reference without making every decode more expensive.
-  const input = speechTensor(prompt);
+  const input = speechTensor(completeTokenFrames(prompt, sampleRate));
   const speaker = speechTensor(samples);
   try {
     return await encoder.run({ audio_values: input, speaker_values: speaker });
+  } finally {
+    speaker.dispose();
+    input.dispose();
+  }
+}
+
+async function sourceTokens(encoder, samples) {
+  const input = speechTensor(completeTokenFrames(samples, sampleRate));
+  const speaker = speechTensor(samples.subarray(0, sampleRate / 2));
+  try {
+    const { audio_tokens: tokens } = await encoder.run(
+      { audio_values: input, speaker_values: speaker }, ['audio_tokens']);
+    try {
+      return tokens.data.slice();
+    } finally {
+      tokens.dispose();
+    }
   } finally {
     speaker.dispose();
     input.dispose();
@@ -254,9 +277,10 @@ async function generate({ mode, reference, source, text, exaggeration }, referen
   const segments = [];
   let offset = 0;
   let pendingGap = 0;
-  async function render(tokens, hasNext, pause = 0) {
+  async function render(tokens, hasNext, pause = 0, sourceLength) {
     // Keep converted speech unfiltered so different strengths can reuse the same decode.
-    const audio = await decode(decoder, speaker, tokens, mode === 'tts' ? tone : null);
+    const audio = await decode(decoder, speaker, tokens, mode === 'tts' ? tone : null,
+      { sourceLength, guidance: mode === 'sts' ? 0.9 : 0.7 });
     if (pendingGap > 0) {
       const gap = tone?.pause ? pendingGap - edgeSilence(audio, sampleRate, true) : pendingGap;
       if (gap > 0) {
@@ -284,12 +308,8 @@ async function generate({ mode, reference, source, text, exaggeration }, referen
     const chunks = cuts.length - 1;
     for (let index = 0; index < chunks; index += 1) {
       postStatus(`발화 변환 중 · ${index + 1}/${chunks}`);
-      const sourceVoice = await encodeVoice(encoder, source.subarray(cuts[index], cuts[index + 1]));
-      try {
-        await render(sourceVoice.audio_tokens.data.slice(), index + 1 < chunks);
-      } finally {
-        disposeVoice(sourceVoice);
-      }
+      const clip = source.subarray(cuts[index], cuts[index + 1]);
+      await render(await sourceTokens(encoder, clip), index + 1 < chunks, 0, clip.length);
     }
   }
   return { mode, pcm: concat(clips, Float32Array), segments, referenceKey, sourceGain };
@@ -341,7 +361,8 @@ async function enhance(generation) {
     for (const [index, { tokens, offset, length }] of segments.entries()) {
       if (length < sampleRate * 0.5) continue;
       postStatus(`음색 비교 중 · ${index + 1}/${segments.length}`);
-      const other = await decode(decoder, alternate, tokens, generation.mode === 'tts' ? tone : null);
+      const other = await decode(decoder, alternate, tokens, generation.mode === 'tts' ? tone : null,
+        { sourceLength: generation.mode === 'sts' ? length : undefined, guidance: 0.9 });
       if (other.length !== length || !other.every(Number.isFinite)) continue;
       fadeEdges(other, sampleRate, index > 0, index + 1 < segments.length);
       const original = pcm.subarray(offset, offset + length);

@@ -188,6 +188,8 @@ def _verify_speaker(model, bias):
     if not np.linalg.norm(reduced[0, 0] - bias) < np.linalg.norm(features[0, 0] - bias):
         raise ValueError("Inactive frames inflated speaker confidence")
     tokens, = session.run(["audio_tokens"], {"audio_values": tone[:, :192000], "speaker_values": tone})
+    short_probe, = session.run(["audio_tokens"], {"audio_values": tone[:, :192000], "speaker_values": tone[:, :12000]})
+    np.testing.assert_array_equal(short_probe, tokens)
     if tokens.shape != (1, 200):
         raise ValueError("Eight-second source truncated during voice conversion")
     print("Verified T3 and decoder speaker conditioning", flush=True)

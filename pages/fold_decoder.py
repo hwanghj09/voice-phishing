@@ -114,6 +114,32 @@ def _fold_decoder(graph):
             del graph.initializer[i]
 
 
+def _expose_guidance(graph):
+    """Use the same classifier-free guidance scale in all ten Euler steps."""
+    # The pinned graph shares the two coefficients between the first step
+    # and the loop. Only rewire the guidance pair after each final projection.
+    weights = {w.name: w for w in graph.initializer}
+    replaced = set()
+    loop = next(n for n in graph.node if n.op_type == "Loop")
+    body = next(a.g for a in loop.attribute if a.name == "body")
+    for block in (graph, body):
+        index, = (i for i, n in enumerate(block.node)
+                  if n.name.startswith("/final_proj") and n.op_type == "Conv")
+        positive, negative, subtract = block.node[index + 3:index + 6]
+        assert (positive.op_type, negative.op_type, subtract.op_type) == ("Mul", "Mul", "Sub")
+        assert list(subtract.input) == [positive.output[0], negative.output[0]]
+        for node, expected, name in ((positive, 1.7, "guided_weight"), (negative, 0.7, "guidance")):
+            np.testing.assert_array_equal(numpy_helper.to_array(weights[node.input[1]]), np.float32(expected))
+            replaced.add(node.input[1])
+            node.input[1] = name
+    for i in reversed(range(len(graph.initializer))):
+        if graph.initializer[i].name in replaced:
+            del graph.initializer[i]
+    graph.input.append(helper.make_tensor_value_info("guidance", TensorProto.FLOAT, []))
+    graph.initializer.append(numpy_helper.from_array(np.array(1, dtype=np.float32), "unit_weight"))
+    graph.node.insert(0, helper.make_node("Add", ["unit_weight", "guidance"], ["guided_weight"]))
+
+
 def _probe(model, cases):
     # Set seeds only on the temporary test graph. Production keeps fresh noise.
     random_nodes = [n for n in model.graph.node if n.op_type.startswith("Random")]
@@ -142,8 +168,14 @@ def optimize_decoder(path):
     ]
     original = _probe(model, cases)
     _fold_decoder(model.graph)
+    _expose_guidance(model.graph)
+    for case in cases:
+        case["guidance"] = np.array(0.7, dtype=np.float32)
     onnx.checker.check_model(model)
-    for expected, actual in zip(original, _probe(model, cases), strict=True):
+    outputs = _probe(model, cases + [dict(cases[0], guidance=np.array(0.9, dtype=np.float32))])
+    guided = outputs.pop()
+    assert guided.shape == original[0].shape and np.isfinite(guided).all()
+    for expected, actual in zip(original, outputs, strict=True):
         assert actual.size and np.isfinite(actual).all()
         np.testing.assert_array_equal(expected, actual)
     onnx.save_model(model, path)

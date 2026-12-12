@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, comparisonRanges, decoderPrompts, edgeSilence,
+  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, comparisonRanges, completeTokenFrames,
+  decoderPrompts, edgeSilence,
   matchTone, normalizeKorean, pauseLength, peakScale,
   pitchProfile, pitchShift, poolSpeakers, preservesPitch,
   quietCuts, referenceClips, representativePrompt, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
@@ -97,6 +98,19 @@ test('prompt selection skips redundant probes and rejects clipped or mostly quie
     const choices = decoderPrompts(recording, rate);
     assert.equal(choices.length, 1);
     assert.deepEqual(choices[0], short);
+  }
+});
+
+test('S3 prompts and source clips preserve the final samples while aligning to full tokens', () => {
+  const rate = 24000;
+  for (const length of [141600, 144000, 43200, 43201, 44159]) {
+    const input = new Float32Array(length);
+    input[length - 1] = 0.7;
+    const padded = completeTokenFrames(input, rate);
+    assert.equal(padded.length, Math.ceil(length / 960) * 960);
+    assert.deepEqual(padded.subarray(0, length), input);
+    assert.ok(padded.subarray(length).every(x => x === 0));
+    if (length % 960 === 0) assert.equal(padded, input);
   }
 });
 
