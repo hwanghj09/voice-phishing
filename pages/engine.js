@@ -29,7 +29,7 @@ export async function generateInBrowser(payload, report) {
   const source = mode === 'sts' ? await readAudio(payload.get('source'), 0.5) : null;
   const options = {
     mode, reference, source, text: String(payload.get('text') || '').trim(),
-    strength: payload.get('strength') ?? 'balanced',
+    strength: payload.get('strength') ?? 'auto',
     speed: Number(payload.get('speed') ?? 1), exaggeration: Number(payload.get('exaggeration') ?? 0.5),
   };
   return run(options, report, source ? [reference.buffer, source.buffer] : [reference.buffer]);

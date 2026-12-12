@@ -4,7 +4,7 @@ import { Mp3Encoder } from './vendor/lamejs.js';
 import { SimpleFilter, SoundTouch } from './vendor/soundtouch.js';
 import { Rnnoise } from './vendor/rnnoise.js';
 import {
-  applySpeechEnvelope, cleanSpeech, compactReference, edgeSilence, fadeEdges, matchTone,
+  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, edgeSilence, fadeEdges, matchTone,
   pauseLength, peakScale, pitchProfile, pitchShift, poolSpeakers, preservesPitch, quietCuts,
   referenceClips, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
 } from './quality.js';
@@ -377,20 +377,45 @@ function adjustPlayback(pcm, speed, semitones = 0) {
   return Float32Array.from({ length: produced }, (_, index) => stereo[index * 2]);
 }
 
-function encodeMp3(pcm, { mode, speed, strength, sourceGain }) {
-  if (mode === 'sts') {
-    if (strength !== 'original') {
-      const shift = pitchShift(referencePitch(), pitchProfile(pcm, sampleRate), strength);
-      pcm = adjustPlayback(pcm, 1, shift);
-    }
-    pcm = matchTone(pcm, sampleRate, referenceVoice.tone, strength);
-  } else {
-    pcm = adjustPlayback(pcm, speed);
-  }
+function convertTone(pcm, sourceGain, strength, shift) {
+  pcm = adjustPlayback(pcm, 1, shift);
+  pcm = matchTone(pcm, sampleRate, referenceVoice.tone, strength);
   // Suppress decoder artifacts in pauses only when the input timing still matches.
   if (sourceGain && Math.abs(pcm.length / sampleRate - sourceGain.length / 100) < 0.15) {
     pcm = applySpeechEnvelope(pcm, sourceGain);
   }
+  return pcm;
+}
+
+async function prepareOutput(generation, enhanced = false) {
+  const { mode, speed, strength, sourceGain } = generation;
+  const pcm = enhanced ? generation.improved : generation.pcm;
+  if (mode === 'tts') return adjustPlayback(pcm, speed);
+  const cache = enhanced ? 'autoEnhanced' : 'auto';
+  if (strength === 'auto' && generation[cache]) return generation[cache].pcm;
+
+  const pitch = strength === 'original' ? null : pitchProfile(pcm, sampleRate);
+  const shift = level => pitch ? pitchShift(referencePitch(), pitch, level) : 0;
+  const render = level => level === 'toneOnly'
+    ? convertTone(pcm, sourceGain, 'strong', 0)
+    : convertTone(pcm, sourceGain, level, shift(level));
+  if (strength !== 'auto') return render(strength);
+
+  const candidates = ['balanced', 'original', 'strong'];
+  if (shift('strong')) candidates.push('toneOnly');
+  const encoder = await session('speech_encoder', '화자 분석');
+  const target = referenceVoice.speaker.speaker_embeddings.data;
+  postStatus('보정한 음성과 기준 녹음의 화자 유사도를 비교하고 있습니다…');
+  const best = await bestTimbre(pcm, sampleRate, candidates, render,
+    clip => scoreVoice(encoder, target, clip));
+  // Enhancement is selected on decoder audio. Verify the final comparison
+  // again after pitch, equalization and pause suppression.
+  if (enhanced && !(best.score > generation.auto.score)) best.pcm = null;
+  generation[cache] = best;
+  return best.pcm;
+}
+
+function encodeMp3(pcm) {
   const encoder = new Mp3Encoder(1, sampleRate, 128);
   const scale = peakScale(pcm);
   const parts = [];
@@ -416,7 +441,9 @@ self.onmessage = async ({ data }) => {
       if (!lastGeneration) throw new Error('음성을 먼저 생성해 주세요.');
       if (lastGeneration.improved === undefined) lastGeneration.improved = await enhance(lastGeneration);
       if (!lastGeneration.improved) return self.postMessage({ unchanged: true });
-      const audio = encodeMp3(lastGeneration.improved, lastGeneration);
+      const pcm = await prepareOutput(lastGeneration, true);
+      if (!pcm) return self.postMessage({ unchanged: true });
+      const audio = encodeMp3(pcm);
       self.postMessage({ audio }, [audio.buffer]);
       return;
     }
@@ -432,7 +459,7 @@ self.onmessage = async ({ data }) => {
     }
     lastGeneration.speed = data.speed;
     lastGeneration.strength = data.strength;
-    const audio = encodeMp3(lastGeneration.pcm, lastGeneration);
+    const audio = encodeMp3(await prepareOutput(lastGeneration));
     self.postMessage({ audio }, [audio.buffer]);
   } catch (error) {
     console.error(error);

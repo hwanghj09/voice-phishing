@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  applySpeechEnvelope, cleanSpeech, compactReference, edgeSilence, matchTone, normalizeKorean, pauseLength, peakScale,
+  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, comparisonRanges, edgeSilence,
+  matchTone, normalizeKorean, pauseLength, peakScale,
   pitchProfile, pitchShift, poolSpeakers, preservesPitch,
   quietCuts, referenceClips, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
 } from './quality.js';
@@ -215,6 +216,37 @@ test('emphasis follows reference dynamics without raising silent frames or chang
     assert.equal(result.length, original.length);
     assert.equal(Math.abs(result[rate * 0.9]), 0);
   }
+});
+
+test('automatic timbre selection compares processed candidates and rejects invalid scores', async () => {
+  const rate = 1000;
+  const samples = new Float32Array(rate).fill(0.1);
+  const render = name => samples.map(() => name);
+  const levels = [1, 2, 3, 4];
+  const winner = await bestTimbre(samples, rate, levels, render,
+    async clip => [0, 0.6, NaN, 0.5, 0.85][clip[0]]);
+  assert.equal(winner.pcm[0], 4);
+  assert.equal(winner.score, 0.85);
+  for (const fixed of [NaN, 0.5]) {
+    const fallback = await bestTimbre(samples, rate, levels, render, async () => fixed);
+    assert.equal(fallback.pcm[0], 1);
+  }
+  const quiet = await bestTimbre(new Float32Array(rate), rate, levels, render, assert.fail);
+  assert.equal(quiet.pcm[0], 1);
+});
+
+test('automatic timbre selection includes the end of long speech and weights voiced time', async () => {
+  const rate = 1000;
+  const samples = new Float32Array(20 * rate).fill(0.1);
+  samples.fill(0, 2 * rate, 10 * rate);
+  assert.deepEqual(comparisonRanges(samples, rate), [
+    { start: 0, end: 10000, active: 50 }, { start: 10000, end: 20000, active: 250 },
+  ]);
+  const best = await bestTimbre(samples, rate, [1, 2],
+    level => samples.map((_, i) => i < 10 * rate ? level : 3 - level),
+    async clip => clip[0] === 1 ? 0.95 : 0.65);
+  assert.equal(best.pcm[0], 2);
+  assert.ok(Math.abs(best.score - 0.9) < 1e-6);
 });
 
 test('conversion strength limits pitch correction and skips unreliable estimates', () => {

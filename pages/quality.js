@@ -299,6 +299,43 @@ export function speakerSimilarity(reference, candidate) {
   return dot / Math.sqrt(a * b);
 }
 
+// Score the same portions of every candidate. The speaker encoder accepts
+// at most ten seconds, so divide evenly to avoid a tiny final window.
+export function comparisonRanges(samples, rate) {
+  const count = Math.ceil(samples.length / (10 * rate));
+  const step = Math.round(rate * 0.04);
+  const ranges = [];
+  for (let i = 0; i < count; i++) {
+    const start = Math.floor(i * samples.length / count);
+    const end = Math.floor((i + 1) * samples.length / count);
+    let active = 0;
+    for (let j = start; j + step <= end; j += step) {
+      if (meanPower(samples, j, j + step) >= 0.002 ** 2) active++;
+    }
+    if (active >= 6 && end - start >= 0.5 * rate) ranges.push({ start, end, active });
+  }
+  return ranges;
+}
+
+export async function bestTimbre(samples, rate, candidates, render, score) {
+  const ranges = comparisonRanges(samples, rate);
+  const frames = ranges.reduce((sum, range) => sum + range.active, 0);
+  let best;
+  for (const name of candidates) {
+    const pcm = render(name);
+    if (pcm.length !== samples.length || !pcm.every(Number.isFinite)) continue;
+    if (!frames) return { pcm, score: -Infinity };
+    let total = 0;
+    for (const { start, end, active } of ranges) {
+      total += active * await score(pcm.subarray(start, end));
+    }
+    const similarity = Number.isFinite(total) ? total / frames : -Infinity;
+    // Balanced comes first and wins ties, including unavailable embeddings.
+    if (!best || similarity > best.score) best = { pcm, score: similarity };
+  }
+  return best ?? { pcm: samples, score: -Infinity };
+}
+
 // Pool directions, keeping the primary embedding's scale. A louder take
 // should not outweigh a longer recording of the same speaker.
 export function poolSpeakers(primary, sections) {

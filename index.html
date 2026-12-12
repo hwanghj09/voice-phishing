@@ -116,11 +116,12 @@ audio{width:100%;margin:4px 0 10px}
 </div>
 <label for="strength">변환 강도</label>
 <select id="strength" name="strength" aria-describedby="strength-help">
+<option value="auto" selected>음색 우선 (자동)</option>
 <option value="original">기존 방식</option>
-<option value="balanced" selected>균형</option>
+<option value="balanced">균형</option>
 <option value="strong">강하게</option>
 </select>
-<p id="strength-help">원래 목소리가 많이 남으면 ‘강하게’를 선택해 다시 생성하세요. 기준 음성의 음높이와 음색을 더 많이 반영합니다.</p>
+<p id="strength-help">‘음색 우선’은 한 번 합성한 음성을 여러 방식으로 보정하고, 기준 녹음과 화자 유사도가 가장 높은 결과를 고릅니다.</p>
 </div>
 </section>
 </div>
