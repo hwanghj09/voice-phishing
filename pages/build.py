@@ -13,6 +13,8 @@ from urllib.request import urlopen
 import onnx
 from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
+from fold_decoder import optimize_decoder
+
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_REVISION = "19b94afe41de738624b2f3afc75b4cd56221fbeb"
 MODEL_URL = f"https://huggingface.co/Masterx/chatterbox-multilingual-v3-ONNX/resolve/{MODEL_REVISION}/"
@@ -69,8 +71,12 @@ def build_model(name, spec, destination, model_source):
             quantizer = MatMulNBitsQuantizer(graph, block_size=32, is_symmetric=True)
             quantizer.process()
             quantizer.model.save_model_to_file(str(combined), use_external_data_format=False)
+            del quantizer
         else:
             onnx.save_model(graph, combined, save_as_external_data=False)
+        del graph
+        if name == "conditional_decoder":
+            optimize_decoder(combined)
         with combined.open("rb") as model:
             while data := model.read(PART_BYTES):
                 part = f"{name}-{len(parts):02d}.bin"
@@ -82,7 +88,7 @@ def build_model(name, spec, destination, model_source):
 
 
 def build(output, node_modules, model_source):
-    model_dir = f"models-{MODEL_REVISION[:12]}-q4"
+    model_dir = f"models-{MODEL_REVISION[:12]}-q4-loop"
     models = output / model_dir
     vendor = output / "vendor"
     models.mkdir(parents=True, exist_ok=True)
