@@ -87,7 +87,97 @@ function meanPower(samples, start, end) {
   return sum / (end - start);
 }
 
-export function voiceReference(samples, rate) {
+// RNNoise processes 10 ms frames at 48 kHz. Keep 160 ms around speech
+// for consonants, then fade to silence over another 60 ms.
+function speechEnvelope(active, minimumFrames, label) {
+  const gain = new Float32Array(active.length);
+  let speech = 0;
+  let run = 0;
+  for (let i = 0; i < active.length; i++) {
+    run = active[i] ? run + 1 : 0;
+    if (run < 3) continue;
+    speech += run === 3 ? 3 : 1;
+    for (let j = Math.max(0, i - 24); j <= Math.min(i + 22, gain.length - 1); j++) {
+      const distance = Math.max(i - 2 - j, j - i);
+      gain[j] = Math.max(gain[j], Math.min(1, (22 - distance) / 6));
+    }
+  }
+  if (speech < minimumFrames) {
+    throw new Error(label + '에서 말소리를 찾기 어렵습니다. 마이크 가까이에서 다시 녹음해 주세요.');
+  }
+  return gain;
+}
+
+export function applySpeechEnvelope(samples, gain) {
+  const output = new Float32Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const position = i * gain.length / samples.length;
+    const frame = Math.floor(position);
+    const next = gain[frame + 1] ?? gain[frame];
+    output[i] = samples[i] * (gain[frame] + (next - gain[frame]) * (position - frame));
+  }
+  return output;
+}
+
+// Symmetric half-band low-pass filter for 48 -> 24 kHz. Even taps
+// except the center are zero. Centering avoids shifting the speech.
+const halfBand = Array.from({ length: 10 }, (_, i) => {
+  const n = i * 2 + 1;
+  const window = 0.54 + 0.46 * Math.cos(Math.PI * n / 20);
+  return window * Math.sin(Math.PI * n / 2) / (Math.PI * n);
+});
+
+export function cleanSpeech(samples, rnnoise, isReference) {
+  const size = rnnoise.frameSize;
+  const count = Math.ceil(samples.length / size);
+  const active = new Uint8Array(count);
+  const audible = new Uint8Array(count);
+  const frame = new Float32Array(size);
+  const filtered = new Float32Array(count * size + 40);
+  const state = rnnoise.createDenoiseState();
+  try {
+    // Flush the two frames of model latency, including the last partial frame.
+    for (let i = 0; i < count + 2; i++) {
+      for (let j = 0; j < size; j++) frame[j] = (samples[i * size + j] ?? 0) * 32768;
+      const probability = state.processFrame(frame);
+      if (i < 2) continue;
+      const power = meanPower(frame, 0, size);
+      active[i - 2] = probability >= 0.6 && power >= 50 ** 2;
+      audible[i - 2] = power >= 16 ** 2;
+      filtered.set(frame, 20 + (i - 2) * size);
+    }
+  } finally {
+    state.destroy();
+  }
+  const gain = speechEnvelope(active, isReference ? 15 : 6, isReference ? '기준 음성' : '변환할 발화');
+  const audio = new Float32Array(Math.ceil(samples.length / 2));
+  for (let i = 0; i < audio.length; i++) {
+    const center = 20 + i * 2;
+    let value = 0.5 * filtered[center];
+    for (let j = 0; j < halfBand.length; j++) {
+      const offset = 2 * j + 1;
+      value += halfBand[j] * (filtered[center - offset] + filtered[center + offset]);
+    }
+    audio[i] = value / 32768;
+  }
+  const cleaned = applySpeechEnvelope(audio, gain);
+  if (!isReference) {
+    // The decoder can fill short pauses inside the VAD padding. Fade only
+    // its output, keeping 90 ms on each side of even faint consonants.
+    let last = -1;
+    for (let i = 0; i <= count; i++) {
+      if (i < count && !audible[i]) continue;
+      for (let j = last + 10; j <= i - 10; j++) {
+        const distance = Math.min(j - last, i - j);
+        gain[j] = Math.min(gain[j], Math.max(0, (13 - distance) / 4));
+      }
+      last = i;
+    }
+  }
+  return { audio: cleaned, gain };
+}
+
+function selectClips(samples, rate, maxSeconds, includeSections) {
   const frameSize = Math.round(rate * 0.02);
   const power = [];
   const saturated = [];
@@ -108,7 +198,7 @@ export function voiceReference(samples, rate) {
     throw new Error('기준 음성에서 또렷한 소리를 찾기 어렵습니다. 마이크 가까이에서 다시 녹음해 주세요.');
   }
 
-  const window = Math.min(activity.length, Math.floor(10 * rate / frameSize));
+  const window = Math.min(activity.length, Math.floor(maxSeconds * rate / frameSize));
   // Prefer intact speech over saturated peaks when the recording is long.
   const scores = activity.map((active, i) => saturated[i] ? -1 : active);
   let score = scores.slice(0, window).reduce((total, value) => total + value, 0);
@@ -124,17 +214,45 @@ export function voiceReference(samples, rate) {
 
   // If every spoken frame clipped, never select an empty window instead.
   if (highest <= 0) best = Math.min(activity.length - window, Math.max(0, activity.indexOf(1) - 8));
-  const selected = activity.slice(best, best + window);
-  const padding = Math.round(rate * 0.16);
-  const minimum = Math.min(3 * rate, samples.length);
-  let start = Math.max(best * frameSize, (best + selected.indexOf(1)) * frameSize - padding);
-  const end = Math.min(samples.length, (best + window) * frameSize,
-    Math.max(start + minimum, (best + selected.lastIndexOf(1) + 1) * frameSize + padding));
-  start = Math.min(start, end - minimum);
+  function extract(first, last) {
+    const selected = activity.slice(first, last);
+    const minimum = Math.min(3 * rate, samples.length);
+    let start = Math.max(first, first + selected.indexOf(1) - 8) * frameSize;
+    const end = Math.min(samples.length, last * frameSize,
+      Math.max(start + minimum, (first + selected.lastIndexOf(1) + 9) * frameSize));
+    start = Math.min(start, end - minimum);
+    const clip = samples.subarray(start, end);
+    const peak = clip.reduce((highestSample, value) => Math.max(highestSample, Math.abs(value)), 0);
+    return peak < 0.2 ? clip.map(value => value * Math.min(3, 0.4 / peak)) : clip;
+  }
 
-  const clip = samples.subarray(start, end);
-  const peak = clip.reduce((highestSample, value) => Math.max(highestSample, Math.abs(value)), 0);
-  return peak < 0.2 ? clip.map(value => value * Math.min(3, 0.4 / peak)) : clip;
+  const clips = [extract(best, best + window)];
+  // Use disjoint sections for speaker analysis. A quiet or distorted tail
+  // must not dilute a clean prompt, even when the recording is long.
+  function addSections(first, last) {
+    const count = Math.ceil((last - first) / window);
+    for (let i = 0; i < count; i++) {
+      const begin = first + Math.round(i * (last - first) / count);
+      const end = first + Math.round((i + 1) * (last - first) / count);
+      if (Math.min(end * frameSize, samples.length) - begin * frameSize < 3 * rate) continue;
+      const section = scores.slice(begin, end);
+      if (section.includes(-1) || section.reduce((sum, value) => sum + value, 0) < section.length * 0.5) continue;
+      clips.push(extract(begin, end));
+    }
+  }
+  if (includeSections) {
+    addSections(0, best);
+    addSections(best + window, activity.length);
+  }
+  return clips;
+}
+
+export function referenceClips(samples, rate) {
+  return selectClips(samples, rate, 10, true);
+}
+
+export function voiceReference(samples, rate, maxSeconds = 10) {
+  return selectClips(samples, rate, maxSeconds, false)[0];
 }
 
 // The second decoder prompt can include more speech without lengthening the
@@ -179,6 +297,182 @@ export function speakerSimilarity(reference, candidate) {
     b += candidate[i] ** 2;
   }
   return dot / Math.sqrt(a * b);
+}
+
+// Pool directions, keeping the primary embedding's scale. A louder take
+// should not outweigh a longer recording of the same speaker.
+export function poolSpeakers(primary, sections) {
+  const norm = Math.hypot(...primary);
+  if (!norm || !Number.isFinite(norm)) return;
+  const sum = primary.slice();
+  for (const { vector, weight } of sections) {
+    const gain = weight * norm / Math.hypot(...vector);
+    if (!Number.isFinite(gain)) continue;
+    for (let i = 0; i < sum.length; i++) sum[i] += vector[i] * gain;
+  }
+  const scale = norm / Math.hypot(...sum);
+  if (Number.isFinite(scale)) primary.set(sum.map(value => value * scale));
+}
+
+// Estimate the typical pitch and its central range in semitones. On each
+// 50 ms frame use the first strong autocorrelation peak to avoid octaves.
+export function pitchProfile(samples, rate) {
+  const stride = Math.max(1, Math.round(rate / 6000));
+  const down = new Float32Array(Math.floor(samples.length / stride));
+  for (let i = 0; i < down.length; i++) {
+    for (let j = 0; j < stride; j++) down[i] += samples[i * stride + j] / stride;
+  }
+  const hz = rate / stride;
+  const size = Math.round(hz * 0.05);
+  const minLag = Math.floor(hz / 450);
+  const maxLag = Math.ceil(hz / 65);
+  const correlation = new Float32Array(maxLag + 2);
+  const pitches = [];
+  for (let start = 0; start + size <= down.length; start += Math.round(size / 2)) {
+    const frame = down.subarray(start, start + size);
+    const mean = frame.reduce((sum, x) => sum + x, 0) / size;
+    const centered = frame.map(x => x - mean);
+    if (meanPower(centered, 0, size) < 0.002 ** 2) continue;
+    for (let lag = minLag - 1; lag <= maxLag + 1; lag++) {
+      let cross = 0, power = 0;
+      for (let i = lag; i < size; i++) {
+        const a = centered[i], b = centered[i - lag];
+        cross += a * b;
+        power += a * a + b * b;
+      }
+      correlation[lag] = 2 * cross / power;
+    }
+    const threshold = Math.max(0.7, 0.9 * Math.max(...correlation));
+    for (let lag = minLag; lag <= maxLag; lag++) {
+      const peak = correlation[lag];
+      if (peak >= threshold && peak > correlation[lag - 1] && peak >= correlation[lag + 1]) {
+        pitches.push(12 * Math.log2(hz / lag));
+        break;
+      }
+    }
+  }
+  if (pitches.length < 8) return null;
+  pitches.sort((a, b) => a - b);
+  const quantile = q => pitches[Math.floor(q * pitches.length)];
+  return { center: quantile(0.5), range: quantile(0.8) - quantile(0.2) };
+}
+
+export function preservesPitch(target, before, after) {
+  if (!target || !before) return true;
+  if (!after) return false;
+  // Allow one semitone of variation between takes of the same utterance.
+  return ['center', 'range'].every(key =>
+    Math.abs(target[key] - after[key]) <= Math.abs(target[key] - before[key]) + 1);
+}
+
+// Broad bands avoid following individual harmonics or specific vowels.
+const toneBands = [180, 400, 900, 2000, 4500];
+
+function bandpass(samples, rate, frequency) {
+  const omega = 2 * Math.PI * frequency / rate;
+  const alpha = Math.sin(omega) / (2 * 1.2); // Q = 1.2
+  const gain = alpha / (1 + alpha);
+  const feedback = 2 * Math.cos(omega) / (1 + alpha);
+  const decay = (1 - alpha) / (1 + alpha);
+  const band = new Float32Array(samples.length);
+  let y1 = 0, y2 = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const y = gain * (samples[i] - (samples[i - 2] ?? 0)) + feedback * y1 - decay * y2;
+    band[i] = y;
+    y2 = y1;
+    y1 = y;
+  }
+  return band;
+}
+
+export function voiceProfile(samples, rate) {
+  const size = Math.round(rate * 0.04);
+  const frames = [];
+  for (let start = 0; start + size <= samples.length; start += size) {
+    const power = meanPower(samples, start, start + size);
+    frames.push({ start, power });
+  }
+  const audible = frames.filter(frame => frame.power >= 0.002 ** 2).sort((a, b) => a.power - b.power);
+  if (audible.length < 12) return null;
+  const strong = audible[Math.floor(audible.length * 0.9)].power;
+  const active = audible.filter(frame => frame.power >= strong / 100);
+  if (active.length < 12) return null;
+  const bands = toneBands.map(frequency => {
+    const band = bandpass(samples, rate, frequency);
+    const ratios = active.map(({ start, power }) => meanPower(band, start, start + size) / power);
+    ratios.sort((a, b) => a - b);
+    return 10 * Math.log10(Math.max(1e-6, ratios[Math.floor(ratios.length / 2)]));
+  });
+
+  // Time only internal breaks. A single hesitation or a long interruption
+  // isn't enough to establish the speaker's usual phrasing.
+  const pauses = [];
+  let previous = -1;
+  for (const [i, frame] of frames.entries()) {
+    if (frame.power < Math.max(strong / 500, 0.002 ** 2)) continue;
+    const gap = i - previous - 1;
+    if (previous >= 0 && gap >= 3 && gap <= 22) pauses.push(gap * 0.04);
+    previous = i;
+  }
+  pauses.sort((a, b) => a - b);
+  const mid = Math.floor(pauses.length / 2);
+  const pause = pauses.length >= 2 ? (pauses[mid] + pauses[pauses.length - 1 - mid]) / 2 : null;
+  const level = q => 10 * Math.log10(active[Math.floor(q * active.length)].power);
+  const center = level(0.5);
+  const contrast = level(0.8) - level(0.2);
+  const levels = frames.map(({ power }) =>
+    power >= Math.max(strong / 100, 0.002 ** 2) ? 10 * Math.log10(power) - center : 0);
+  return { bands, pause, contrast, levels };
+}
+
+export function pauseLength(base, typical) {
+  if (!typical || base <= 0.05) return base;
+  const sentence = Math.min(0.45, 0.17 + (typical - 0.17) * 0.65);
+  return base < 0.17 ? sentence * base / 0.17 : sentence + base - 0.17;
+}
+
+// Count only very quiet edges, so generated silence doesn't double a pause.
+export function edgeSilence(samples, rate, leading) {
+  const step = Math.round(rate * 0.01);
+  let quiet = 0;
+  while (quiet + step <= samples.length && quiet < rate * 0.5) {
+    const start = leading ? quiet : samples.length - quiet - step;
+    if (meanPower(samples, start, start + step) >= 0.001 ** 2) break;
+    quiet += step;
+  }
+  return quiet;
+}
+
+export function matchTone(samples, rate, target) {
+  if (!target) return samples;
+  const current = voiceProfile(samples, rate);
+  if (!current) return samples;
+  const result = samples.slice();
+  for (const [i, frequency] of toneBands.entries()) {
+    const difference = target.bands[i] - current.bands[i];
+    if (Math.abs(difference) < 0.5) continue;
+    const db = Math.max(-2, Math.min(2, difference * 0.5));
+    const gain = 10 ** (db / 20) - 1;
+    const band = bandpass(samples, rate, frequency);
+    for (let j = 0; j < result.length; j++) result[j] += gain * band[j];
+  }
+  // Adjust stresses already present in this utterance. Interpolate gains
+  // between frame centers, leaving very quiet frames at unity.
+  const difference = target.contrast - current.contrast;
+  if (current.contrast >= 2 && Math.abs(difference) >= 1) {
+    const slope = Math.max(-0.3, Math.min(0.3, 0.5 * difference / current.contrast));
+    const gains = current.levels.map(db => 10 ** (Math.max(-2, Math.min(2, slope * db)) / 20));
+    const size = Math.round(rate * 0.04);
+    for (let i = 0; i < result.length; i++) {
+      const pos = Math.min(gains.length - 1, Math.max(0, i / size - 0.5));
+      const left = Math.floor(pos);
+      result[i] *= gains[left] + (pos - left) * (gains[Math.ceil(pos)] - gains[left]);
+    }
+  }
+  const scale = Math.sqrt(meanPower(samples, 0, samples.length) / meanPower(result, 0, result.length));
+  if (!Number.isFinite(scale)) return samples;
+  for (let i = 0; i < result.length; i++) result[i] *= scale;
+  return result;
 }
 
 export function peakScale(samples) {

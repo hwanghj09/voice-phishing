@@ -53,14 +53,14 @@ audio{width:100%;margin:4px 0 10px}
 <main>
 <header>
 <h1>보이스 스튜디오</h1>
-<p>기준 음성을 골라 새 문장을 읽게 하거나 기존 발화의 음색을 바꿔 보세요.</p>
+<p>기준 음성과 변환할 발화에서 배경 소음을 줄인 뒤 음성을 생성합니다. 한 사람씩 녹음해 주세요.</p>
 <p id="provider" role="status"></p>
 </header>
 <form id="studio">
 <div class="grid">
 <section class="card" aria-labelledby="reference-title">
 <h2 id="reference-title"><label for="reference">기준 음성</label></h2>
-<p id="reference-help">조용한 곳에서 한 사람이 10초 정도 자연스럽게 말해 주세요. 한국어 문장을 읽힐 때는 한국어로 녹음하세요. WAV 또는 MP3, 3~30초, 최대 10 MB.</p>
+<p id="reference-help">조용한 곳에서 한 사람이 평소 말투로 여러 문장을 읽어 주세요. 긴 녹음에서는 여러 구간의 음색을 함께 분석합니다. 한국어 합성에는 한국어 녹음을 권장합니다. WAV 또는 MP3, 3~30초, 최대 10 MB.</p>
 <input id="reference" name="reference" type="file" accept=".wav,.mp3" aria-describedby="reference-help" required>
 <div class="recorder" data-recorder="reference" data-minimum="3">
 <div class="record-controls">
@@ -156,6 +156,9 @@ const recorders = [...document.querySelectorAll('[data-recorder]')].map(panel =>
   url: null,
 }));
 let capture;
+document.addEventListener('play', event => {
+  if (capture && event.target instanceof HTMLAudioElement) event.target.pause();
+}, true);
 let generating = false;
 let preparingBrowser = false;
 let audioUrl;
@@ -271,7 +274,7 @@ async function beginRecording(recorder) {
     const resumed = session.context.resume();
     resumed.catch(() => {});
     session.stream = await navigator.mediaDevices.getUserMedia({ audio: {
-      channelCount: 1, autoGainControl: false, noiseSuppression: false, echoCancellation: false,
+      channelCount: 1, autoGainControl: false, noiseSuppression: true, echoCancellation: true,
     } });
     if (capture !== session) {
       session.stream.getTracks().forEach(track => track.stop());
@@ -472,7 +475,7 @@ form.addEventListener('submit', async event => {
     audioUrl = URL.createObjectURL(audio);
     selectResult(false);
     enhanceButton.hidden = enhancement.hidden = !browserEngine;
-    enhancement.textContent = '음색 강화를 누르면 같은 발화를 한 번 더 합성해 기준 음색에 더 가까운 구간을 고릅니다. 추가 시간이 걸립니다.';
+    enhancement.textContent = '음색 강화를 누르면 같은 발화를 다시 합성해 화자 유사도와 음높이, 억양의 폭을 비교합니다. 추가 시간이 걸립니다.';
     output.hidden = false;
     status.textContent = '음성이 생성되었습니다.';
   } catch (error) {

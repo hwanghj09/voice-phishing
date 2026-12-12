@@ -1,8 +1,10 @@
 """Chatterbox inference and explicit, one-time model installation."""
 
 import argparse
+from dataclasses import dataclass
 from functools import lru_cache
 from io import BytesIO
+import math
 import os
 from pathlib import Path
 import re
@@ -23,7 +25,9 @@ MODE_FILES = {
     "sts": ("s3gen.safetensors",),
 }
 UPLOAD_RATE = 24_000
+NOISE_RATE = 48_000
 MAX_SECONDS = 30
+TONE_BANDS = (180, 400, 900, 2000, 4500)
 
 
 class ModelUnavailable(Exception):
@@ -50,8 +54,8 @@ def run_ffmpeg(arguments, payload):
     ).stdout
 
 
-def trim_reference_edges(pcm, minimum_seconds):
-    """Give the model a speech-rich ten-second window with few clipped frames."""
+def reference_clips(pcm, minimum_seconds):
+    """Select a primary prompt and clean, disjoint sections for the speaker encoders."""
     import numpy as np
 
     frame_samples = UPLOAD_RATE // 50
@@ -70,15 +74,78 @@ def trim_reference_edges(pcm, minimum_seconds):
     best = int(scores.argmax())
     if scores[best] <= 0:
         best = min(len(frames) - width, max(0, int(speech.argmax()) - 8))
-    audible_frames = np.flatnonzero(speech[best:best + width]) * frame_bytes
-    pcm = pcm[best * frame_bytes:(best + width) * frame_bytes]
-
-    padding = 8 * frame_bytes
     minimum_bytes = round(minimum_seconds * UPLOAD_RATE) * 2
-    start = max(0, audible_frames[0] - padding)
-    end = min(len(pcm), max(audible_frames[-1] + frame_bytes + padding, start + minimum_bytes))
-    start = min(start, end - minimum_bytes)
-    return pcm[start:end]
+
+    def extract(first, last):
+        audible = np.flatnonzero(speech[first:last]) + first
+        start = max(first, audible[0] - 8) * frame_bytes
+        end = min(len(pcm), last * frame_bytes, max((audible[-1] + 9) * frame_bytes, start + minimum_bytes))
+        return pcm[min(start, end - minimum_bytes):end]
+
+    clips = [extract(best, best + width)]
+    for first, last in ((0, best), (best + width, len(frames))):
+        count = (last - first + width - 1) // width
+        boundaries = np.linspace(first, last, count + 1).round().astype(int)
+        for begin, end in zip(boundaries, boundaries[1:]):
+            if min(end * frame_bytes, len(pcm)) - begin * frame_bytes < minimum_bytes:
+                continue
+            if not clipped[begin:end].any() and speech[begin:end].mean() >= 0.5:
+                clips.append(extract(begin, end))
+    return clips
+
+
+def apply_speech_envelope(samples, gain):
+    import numpy as np
+
+    positions = np.arange(len(samples)) * (len(gain) / len(samples))
+    envelope = np.interp(positions, np.arange(len(gain)), gain)
+    return samples * envelope.astype(np.float32)
+
+
+def clean_speech(pcm, is_reference):
+    """Suppress noise and preserve the timeline of the original 48 kHz recording."""
+    import numpy as np
+    from pyrnnoise import rnnoise
+    from scipy.ndimage import distance_transform_edt
+    from scipy.signal import resample_poly
+
+    samples = np.frombuffer(pcm, dtype="<i2")
+    size = rnnoise.FRAME_SIZE
+    # Leave headroom for the int16 RNNoise binding and flush its 20 ms delay.
+    level = max(1.0, np.abs(samples.astype(np.float32)).max() / 20000)
+    padded = np.pad((samples / level).astype(np.int16), (0, -len(samples) % size + 2 * size))
+    frames = padded.reshape(-1, size)
+    active = np.zeros(len(frames) - 2, dtype=bool)
+    audible = np.zeros_like(active)
+    state = rnnoise.create()
+    try:
+        for index, frame in enumerate(frames):
+            cleaned, probability = rnnoise.process_mono_frame(state, frame)
+            if index >= 2:
+                frames[index - 2] = cleaned
+                power = np.mean(cleaned.astype(np.float32) ** 2) * level ** 2
+                active[index - 2] = probability >= 0.6 and power >= 50 ** 2
+                audible[index - 2] = power >= 16 ** 2
+    finally:
+        rnnoise.destroy(state)
+
+    # Reject isolated clicks, retain consonants and fade over six 10 ms frames.
+    runs = active[:-2] & active[1:-1] & active[2:]
+    speech = np.zeros_like(active)
+    for offset in range(3):
+        speech[offset:offset + len(runs)] |= runs
+    if speech.sum() < (15 if is_reference else 6):
+        label = "기준 음성" if is_reference else "변환할 발화"
+        raise InvalidAudio(f"{label}에서 말소리를 찾기 어렵습니다. 마이크 가까이에서 다시 녹음해 주세요.")
+    gain = np.clip((22 - distance_transform_edt(~speech)) / 6, 0, 1)
+    filtered = resample_poly(padded[:len(samples)].astype(np.float32), 1, 2)
+    result = apply_speech_envelope(filtered, gain) * level
+    if not is_reference:
+        # Suppress decoder noise inside quiet pauses, preserving 90 ms
+        # around even faint sounds. Leave the model input unchanged.
+        distance = distance_transform_edt(np.pad(~audible, 1))[1:-1]
+        gain = np.minimum(gain, np.clip((13 - distance) / 4, 0, 1))
+    return np.clip(np.rint(result), -32768, 32767).astype("<i2").tobytes(), gain
 
 
 def decode_audio(audio, destination, minimum_seconds, *, trim_reference=False):
@@ -87,21 +154,131 @@ def decode_audio(audio, destination, minimum_seconds, *, trim_reference=False):
         pcm = run_ffmpeg(
             [
                 "-protocol_whitelist", "pipe", "-f", format_name, "-i", "pipe:0",
-                "-ac", "1", "-ar", str(UPLOAD_RATE), "-t", str(MAX_SECONDS + 0.1),
+                "-ac", "1", "-ar", str(NOISE_RATE), "-t", str(MAX_SECONDS + 0.1),
                 "-f", "s16le", "pipe:1",
             ],
             contents,
         )
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         raise InvalidAudio("오디오 파일을 읽을 수 없습니다.") from exc
-    duration = len(pcm) / (2 * UPLOAD_RATE)
+    duration = len(pcm) / (2 * NOISE_RATE)
     if not minimum_seconds <= duration <= MAX_SECONDS:
         raise InvalidAudio(f"오디오 길이는 {minimum_seconds:g}~{MAX_SECONDS}초여야 합니다.")
+    pcm, gain = clean_speech(pcm, trim_reference)
+    sections = []
     if trim_reference:
-        pcm = trim_reference_edges(pcm, minimum_seconds)
+        pcm, *sections = reference_clips(pcm, minimum_seconds)
     with wave.open(str(destination), "wb") as output:
         output.setparams((1, 2, UPLOAD_RATE, 0, "NONE", "not compressed"))
         output.writeframes(pcm)
+    return pcm, sections, gain
+
+
+def bandpass(samples, rate, frequency):
+    from scipy.signal import lfilter
+
+    omega = 2 * math.pi * frequency / rate
+    alpha = math.sin(omega) / (2 * 1.2)
+    return lfilter(
+        [alpha, 0, -alpha], [1 + alpha, -2 * math.cos(omega), 1 - alpha], samples
+    )
+
+
+@dataclass
+class VoiceProfile:
+    bands: list[float]
+    pause: float | None
+    contrast: float
+    levels: list[float]
+
+
+def voice_profile(samples, rate):
+    """Measure spectral balance, internal pauses and emphasis in 40 ms frames."""
+    import numpy as np
+
+    size = round(rate * 0.04)
+    samples = samples[:len(samples) // size * size]
+    power = np.mean(samples.reshape(-1, size) ** 2, axis=1)
+    audible = power[power >= 0.002 ** 2]
+    if len(audible) < 12:
+        return None
+    strong = np.sort(audible)[int(len(audible) * 0.9)]
+    active = power >= max(strong / 100, 0.002 ** 2)
+    if active.sum() < 12:
+        return None
+    bands = []
+    for frequency in TONE_BANDS:
+        band = bandpass(samples, rate, frequency).reshape(-1, size)
+        ratios = np.mean(band[active] ** 2, axis=1) / power[active]
+        median = np.sort(ratios)[len(ratios) // 2]
+        bands.append(10 * math.log10(max(1e-6, median)))
+
+    speech = np.flatnonzero(power >= max(strong / 500, 0.002 ** 2))
+    gaps = np.diff(speech) - 1
+    pauses = gaps[(gaps >= 3) & (gaps <= 22)]
+    pause = float(np.median(pauses) * 0.04) if len(pauses) >= 2 else None
+    db = 10 * np.log10(power[active])
+    ordered = np.sort(db)
+    contrast = ordered[int(0.8 * len(db))] - ordered[int(0.2 * len(db))]
+    levels = np.zeros_like(power)
+    levels[active] = db - ordered[len(db) // 2]
+    return VoiceProfile(bands, pause, float(contrast), levels.tolist())
+
+
+def match_tone(waveform, rate, target):
+    import numpy as np
+    import torch
+
+    if target is None:
+        return waveform
+    samples = waveform[0].cpu().numpy()
+    current = voice_profile(samples, rate)
+    if current is None:
+        return waveform
+    result = samples.copy()
+    for frequency, difference in zip(TONE_BANDS, np.subtract(target.bands, current.bands)):
+        if abs(difference) < 0.5:
+            continue
+        db = np.clip(difference * 0.5, -2, 2)
+        result += (10 ** (db / 20) - 1) * bandpass(samples, rate, frequency)
+    difference = target.contrast - current.contrast
+    if current.contrast >= 2 and abs(difference) >= 1:
+        slope = np.clip(0.5 * difference / current.contrast, -0.3, 0.3)
+        gains = 10 ** (np.clip(slope * np.asarray(current.levels), -2, 2) / 20)
+        centers = (np.arange(len(gains)) + 0.5) * round(rate * 0.04)
+        result *= np.interp(np.arange(len(result)), centers, gains)
+    result *= np.linalg.norm(samples) / np.linalg.norm(result)
+    return torch.from_numpy(result).unsqueeze(0)
+
+
+def enrich_speaker(model, mode, sections, prompt_frames):
+    """Pool speaker vectors while preserving the prompt's speech tokens and mel frames."""
+    import numpy as np
+    import torch
+    import torchaudio
+    from torch.nn.functional import cosine_similarity, normalize
+
+    reference = model.conds.gen if mode == "tts" else model.ref_dict
+    primary = reference["embedding"]
+    pooled = normalize(primary, dim=-1)
+    if mode == "tts":
+        speaker = model.conds.t3.speaker_emb
+    for pcm in sections:
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+        audio = torchaudio.functional.resample(torch.from_numpy(samples), UPLOAD_RATE, 16000)
+        vector = model.s3gen.speaker_encoder.inference(audio[None].to(model.device))
+        agreement = cosine_similarity(primary, vector, dim=-1).item()
+        if not math.isfinite(agreement) or agreement <= 0:
+            continue
+        weight = agreement ** 2 * min(1, len(samples) / prompt_frames)
+        pooled = pooled + weight * normalize(vector, dim=-1)
+        if mode == "tts":
+            extra = model.ve.embeds_from_wavs([audio.numpy()], sample_rate=16000)
+            if np.isfinite(extra).all():
+                speaker = speaker + weight * torch.from_numpy(extra).to(model.device)
+    reference["embedding"] = normalize(pooled, dim=-1) * primary.norm(dim=-1, keepdim=True)
+    if mode == "tts":
+        model.conds.t3.speaker_emb = normalize(speaker, dim=-1)
 
 
 def text_chunks(text):
@@ -118,6 +295,42 @@ def text_chunks(text):
         text = text[boundary:].lstrip()
     if text:
         yield text
+
+
+def reading_groups(text, typical_pause):
+    if typical_pause is None:
+        for chunk in text_chunks(text):
+            yield chunk, 0.15
+        return
+    sentence_pause = min(0.45, 0.17 + (typical_pause - 0.17) * 0.65)
+    for paragraph in text.splitlines():
+        sentences = re.split(r"(?<=[.!?。！？])\s+", paragraph.strip())
+        for index, sentence in enumerate(sentences):
+            chunks = list(text_chunks(sentence))
+            for part, chunk in enumerate(chunks):
+                if part < len(chunks) - 1:
+                    pause = 0.05
+                elif index == len(sentences) - 1:
+                    pause = sentence_pause + 0.14
+                elif chunk.endswith(("?", "!", "？", "！")):
+                    pause = sentence_pause + 0.04
+                else:
+                    pause = sentence_pause
+                yield chunk, pause
+
+
+def edge_silence(clip, rate, *, leading):
+    """Count complete 10 ms quiet frames without trimming any speech."""
+    import torch
+
+    step = round(rate * 0.01)
+    limit = min(clip.shape[-1] // step, 50) * step
+    if not limit:
+        return 0
+    edge = clip[0, :limit] if leading else clip[0, -limit:].flip(0)
+    power = edge.reshape(-1, step).square().mean(dim=1)
+    audible = torch.nonzero(power >= 0.001 ** 2)
+    return int(audible[0, 0]) * step if len(audible) else limit
 
 
 @lru_cache(maxsize=2)
@@ -145,33 +358,50 @@ def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0):
 
     with TemporaryDirectory(prefix="voice-studio-") as work:
         reference_path = Path(work) / "reference.wav"
-        decode_audio(reference, reference_path, minimum_seconds=3, trim_reference=True)
-        if source is not None:
+        prompt, sections, _ = decode_audio(reference, reference_path, minimum_seconds=3, trim_reference=True)
+        if mode == "sts":
             source_path = Path(work) / "source.wav"
-            decode_audio(source, source_path, minimum_seconds=0.5)
+            _, _, source_gain = decode_audio(source, source_path, minimum_seconds=0.5)
 
         model = load_model(mode)
+        import numpy as np
         import torch
         import torchaudio
 
+        samples = np.frombuffer(prompt, dtype="<i2").astype(np.float32) / 32768
+        tone = voice_profile(samples, UPLOAD_RATE)
         with torch.inference_mode():
             if mode == "tts":
                 try:
                     model.prepare_conditionals(str(reference_path), exaggeration=exaggeration)
-                    clips = [
-                        model.generate(chunk, language_id="ko", exaggeration=exaggeration)
-                        for chunk in text_chunks(text)
-                    ]
-                    pause = clips[0].new_zeros((1, int(model.sr * 0.15)))
-                    waveform = torch.cat(
-                        [clips[0], *(item for clip in clips[1:] for item in (pause, clip))],
-                        dim=-1,
-                    )
+                    if sections:
+                        enrich_speaker(model, mode, sections, len(samples))
+                    clips = []
+                    typical_pause = tone.pause if tone else None
+                    pending_gap = 0
+                    for chunk, pause in reading_groups(text, typical_pause):
+                        clip = model.generate(chunk, language_id="ko", exaggeration=exaggeration)
+                        clip = match_tone(clip, model.sr, tone)
+                        if pending_gap > 0 and typical_pause:
+                            pending_gap -= edge_silence(clip, model.sr, leading=True)
+                        if pending_gap > 0:
+                            clips.append(clip.new_zeros((1, pending_gap)))
+                        clips.append(clip)
+                        pending_gap = round(model.sr * pause)
+                        if typical_pause:
+                            pending_gap -= edge_silence(clip, model.sr, leading=False)
+                    waveform = torch.cat(clips, dim=-1)
                 finally:
                     model.conds = None
             else:
                 try:
-                    waveform = model.generate(str(source_path), target_voice_path=str(reference_path))
+                    model.set_target_voice(str(reference_path))
+                    if sections:
+                        enrich_speaker(model, mode, sections, len(samples))
+                    waveform = match_tone(model.generate(str(source_path)), model.sr, tone)
+                    if abs(waveform.shape[-1] / model.sr - len(source_gain) / 100) < 0.15:
+                        masked = apply_speech_envelope(waveform[0].cpu().numpy(), source_gain)
+                        waveform = torch.from_numpy(masked).unsqueeze(0)
                 finally:
                     model.ref_dict = None
 

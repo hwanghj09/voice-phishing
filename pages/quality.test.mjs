@@ -1,8 +1,50 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  compactReference, normalizeKorean, peakScale, quietCuts, speakerSimilarity, speechGroups, voiceReference,
+  applySpeechEnvelope, cleanSpeech, compactReference, edgeSilence, matchTone, normalizeKorean, pauseLength, peakScale,
+  pitchProfile, poolSpeakers, preservesPitch,
+  quietCuts, referenceClips, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
 } from './quality.js';
+
+test('noise suppression flushes the delayed tail, retains pauses and isolates recordings', () => {
+  const size = 480;
+  const samples = new Float32Array(200 * size + 101);
+  samples.fill(0.2, 0, 40 * size);
+  samples.fill(0.3, 150 * size);
+  samples.fill(0.8, 90 * size, 91 * size);
+  let destroyed = 0;
+  const denoiser = {
+    frameSize: size,
+    createDenoiseState() {
+      const queued = [new Float32Array(size), new Float32Array(size)];
+      return {
+        processFrame(frame) {
+          queued.push(frame.slice());
+          frame.set(queued.shift());
+          return frame[0] > 0 ? 1 : 0;
+        },
+        destroy() { destroyed++; },
+      };
+    },
+  };
+  const { audio, gain } = cleanSpeech(samples, denoiser, true);
+  assert.equal(audio.length, Math.ceil(samples.length / 2));
+  assert.ok(audio[30] > 0.19 && audio.at(-30) > 0.29);
+  assert.equal(audio[90 * size / 2], 0);
+  const converted = applySpeechEnvelope(new Float32Array(audio.length).fill(0.4), gain);
+  assert.equal(converted[90 * size / 2], 0);
+  assert.ok(converted.at(-30) > 0.39);
+  const utterance = new Float32Array(100 * size).fill(0.2);
+  utterance.fill(0, 30 * size, 70 * size);
+  utterance.fill(0.001, 30 * size, 34 * size);
+  const source = cleanSpeech(utterance, denoiser, false);
+  assert.equal(source.gain[42], 1); // preserve the quiet consonant and its margin
+  assert.equal(source.gain[44], 0.5);
+  assert.equal(source.gain[50], 0);
+  assert.equal(source.gain[61], 1);
+  assert.throws(() => cleanSpeech(new Float32Array(48000), denoiser, false), /변환할 발화/);
+  assert.equal(destroyed, 3);
+});
 
 test('reads Korean clocks, decimals, dates, and counters in context', () => {
   assert.equal(normalizeKorean('2시 30분에 3명이 3.5%를 확인합니다.'), '두 시 삼십분에 세 명이 삼 점 오 퍼센트를 확인합니다.');
@@ -75,4 +117,116 @@ test('peak limiting preserves waveform ratios and leaves clean samples alone', (
   assert.equal(peakScale([0.1, -0.5]), 1);
   assert.equal(peakScale([0, 0]), 1);
   assert.equal(peakScale([0.5, -2]), 0.48);
+});
+
+test('long reference clips are disjoint and reject silent or clipped extras', () => {
+  const rate = 24000;
+  const audio = new Float32Array(30 * rate).fill(0.3);
+  const clips = referenceClips(audio, rate);
+  assert.deepEqual(clips.map(c => c.length), [10 * rate, 10 * rate, 10 * rate]);
+  assert.deepEqual(clips.map(c => c.byteOffset / c.BYTES_PER_ELEMENT), [0, 10 * rate, 20 * rate]);
+  audio.fill(1, 0, 10 * rate);
+  audio.fill(0, 20 * rate);
+  const [only, extra] = referenceClips(audio, rate);
+  assert.equal(extra, undefined);
+  assert.equal(only.byteOffset / only.BYTES_PER_ELEMENT, 10 * rate);
+  const sample = audio.subarray(0, 10 * rate);
+  sample.fill(0.35, 4 * rate);
+  assert.ok(voiceReference(sample, rate, 6).every(x => x < 0.4));
+});
+
+test('speaker pooling preserves magnitude and ignores invalid vectors', () => {
+  const speaker = Float32Array.of(2, 0);
+  poolSpeakers(speaker, [
+    { vector: [0, 30], weight: 0.5 },
+    { vector: [0, 0], weight: 1 },
+    { vector: [NaN, 1], weight: 1 },
+  ]);
+  assert.ok(Math.abs(Math.hypot(...speaker) - 2) < 1e-6);
+  assert.equal(speaker[1] / speaker[0], 0.5);
+});
+
+test('tone matching moves band balance toward the reference while retaining time and level', () => {
+  const rate = 24000;
+  function sound(low, high) {
+    return Float32Array.from({ length: rate }, (_, i) => {
+      const phase = 2 * Math.PI * i / rate;
+      return low * Math.sin(180 * phase) + high * Math.sin(1980 * phase);
+    });
+  }
+  const target = voiceProfile(sound(0.3, 0.1), rate);
+  const original = sound(0.1, 0.3);
+  const result = matchTone(original, rate, target);
+  const error = audio => voiceProfile(audio, rate).bands.reduce((sum, value, i) => sum + Math.abs(value - target.bands[i]), 0);
+  const power = audio => audio.reduce((sum, sample) => sum + sample ** 2, 0) / audio.length;
+  assert.ok(error(result) < error(original));
+  assert.ok(Math.abs(power(result) / power(original) - 1) < 1e-5);
+  assert.equal(result.length, original.length);
+  assert.deepEqual(original, sound(0.1, 0.3));
+  assert.deepEqual(matchTone(original, rate, voiceProfile(sound(0.2, 0.6), rate)), original);
+});
+
+test('tone matching skips silence and insufficient active speech', () => {
+  const rate = 24000;
+  const sparse = new Float32Array(rate);
+  sparse.fill(0.1, 0, rate / 5);
+  assert.equal(voiceProfile(sparse, rate), null);
+  assert.equal(matchTone(sparse, rate, { bands: [0, -2, -4, -6, -8] }), sparse);
+  assert.equal(voiceProfile(new Float32Array(rate), rate), null);
+});
+
+test('cadence uses repeated internal pauses and ignores long interruptions and edge silence', () => {
+  const rate = 24000;
+  const frame = rate * 0.04;
+  const reference = new Float32Array(frame * 100);
+  for (const start of [5, 25, 60, 80]) reference.fill(0.2, start * frame, (start + 10) * frame);
+  const { pause } = voiceProfile(reference, rate);
+  assert.equal(pause, 0.4);
+  assert.equal(voiceProfile(reference.subarray(0, frame * 55), rate).pause, null);
+  assert.equal(edgeSilence(reference, rate, true), frame * 5);
+  assert.equal(edgeSilence(reference, rate, false), frame * 10);
+  assert.equal(pauseLength(0.17, null), 0.17);
+  assert.equal(pauseLength(0.05, pause), 0.05);
+  assert.ok(pauseLength(0.17, pause) > pauseLength(0.17, 0.12));
+  assert.ok(pauseLength(0.31, pause) > pauseLength(0.21, pause));
+});
+
+test('emphasis follows reference dynamics without raising silent frames or changing timing', () => {
+  const rate = 24000;
+  function speech(soft) {
+    return Float32Array.from({ length: rate * 3 }, (_, i) => {
+      const position = i % rate;
+      const gain = position < 0.4 * rate ? soft : position < 0.8 * rate ? 0.4 : 0;
+      return gain * Math.sin(2 * Math.PI * 200 * i / rate);
+    });
+  }
+  for (const [a, b] of [[0.2, 0.08], [0.08, 0.2]]) {
+    const original = speech(a);
+    const target = voiceProfile(speech(b), rate);
+    const result = matchTone(original, rate, target);
+    const distance = audio => Math.abs(voiceProfile(audio, rate).contrast - target.contrast);
+    assert.ok(distance(result) < distance(original));
+    assert.equal(result.length, original.length);
+    assert.equal(Math.abs(result[rate * 0.9]), 0);
+  }
+});
+
+test('pitch comparison catches changes in register and range while tolerating unvoiced clips', () => {
+  const rate = 24000;
+  function profile(low, high) {
+    const audio = Float32Array.from({ length: rate }, (_, i) => {
+      const frequency = i < rate / 2 ? low : high;
+      return 0.2 * Math.sin(2 * Math.PI * frequency * i / rate);
+    });
+    return pitchProfile(audio, rate);
+  }
+  const original = profile(120, 150);
+  const silence = pitchProfile(new Float32Array(rate), rate);
+  assert.equal(silence, null);
+  assert.ok(Math.abs(original.range - 12 * Math.log2(150 / 120)) < 0.2);
+  assert.equal(preservesPitch(original, original, profile(240, 300)), false);
+  assert.equal(preservesPitch(original, original, profile(150, 150)), false);
+  assert.equal(preservesPitch(original, original, silence), false);
+  assert.equal(preservesPitch(original, silence, silence), true);
+  assert.equal(preservesPitch(original, profile(150, 150), original), true);
 });

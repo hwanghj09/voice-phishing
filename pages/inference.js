@@ -2,7 +2,12 @@ import { InferenceSession, Tensor, env } from './vendor/ort.wasm.min.js';
 import { Tokenizer } from './vendor/tokenizers.min.js';
 import { Mp3Encoder } from './vendor/lamejs.js';
 import { SimpleFilter, SoundTouch } from './vendor/soundtouch.js';
-import { compactReference, fadeEdges, peakScale, quietCuts, speakerSimilarity, speechGroups, voiceReference } from './quality.js';
+import { Rnnoise } from './vendor/rnnoise.js';
+import {
+  applySpeechEnvelope, cleanSpeech, compactReference, edgeSilence, fadeEdges, matchTone,
+  pauseLength, peakScale, pitchProfile, poolSpeakers, preservesPitch, quietCuts,
+  referenceClips, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
+} from './quality.js';
 
 const sampleRate = 24000;
 const textStart = 255;
@@ -146,7 +151,7 @@ async function synthesizeTokens(text, exaggeration, reference, embed, language) 
   return result;
 }
 
-async function decode(decoder, reference, tokens) {
+async function decode(decoder, reference, tokens, tone) {
   const data = concat([reference.audio_tokens.data, tokens], BigInt64Array);
   const speechTokens = new Tensor('int64', data, [1, data.length]);
   try {
@@ -157,7 +162,7 @@ async function decode(decoder, reference, tokens) {
     });
     const pcm = waveform.data.slice(0, Math.max(1, waveform.data.length - 960));
     waveform.dispose();
-    return pcm;
+    return matchTone(pcm, sampleRate, tone);
   } finally {
     speechTokens.dispose();
   }
@@ -167,10 +172,10 @@ function disposeVoice(voice) {
   Object.values(voice).forEach(tensor => tensor.dispose());
 }
 
-async function encodeVoice(encoder, samples, reference = false) {
+async function encodeVoice(encoder, samples, prompt = samples) {
   // The decoder uses a six-second prompt. The two speaker encoders can
   // analyze the full reference without making every decode more expensive.
-  const input = speechTensor(reference ? samples.subarray(0, 6 * sampleRate) : samples);
+  const input = speechTensor(prompt);
   const speaker = speechTensor(samples);
   try {
     return await encoder.run({ audio_values: input, speaker_values: speaker });
@@ -180,30 +185,89 @@ async function encodeVoice(encoder, samples, reference = false) {
   }
 }
 
+async function analyzeReference(encoder, [samples, ...sections]) {
+  const prompt = samples.length > 6 * sampleRate ? voiceReference(samples, sampleRate, 6) : samples;
+  const speaker = await encodeVoice(encoder, samples, prompt);
+  const primary = speaker.speaker_embeddings.data;
+  const contributions = [];
+  let tokenWeight = 1;
+  try {
+    for (const section of sections) {
+      const extra = await encodeVoice(encoder, section, prompt);
+      try {
+        const vector = extra.speaker_embeddings.data;
+        const agreement = speakerSimilarity(primary, vector);
+        if (!Number.isFinite(agreement) || agreement <= 0) continue;
+        const weight = agreement ** 2 * Math.min(1, section.length / samples.length);
+        contributions.push({ vector: vector.slice(), weight });
+        // Only blend the first (speaker) token for long sections. The
+        // remaining tokens carry the decoder prompt's speech content.
+        if (Math.min(section.length, samples.length) >= 6 * sampleRate) {
+          const width = speaker.audio_features.dims[2];
+          const token = speaker.audio_features.data.subarray(0, width);
+          const other = extra.audio_features.data;
+          if (!other.subarray(0, width).every(Number.isFinite)) continue;
+          tokenWeight += weight;
+          for (let i = 0; i < width; i++) token[i] += (other[i] - token[i]) * weight / tokenWeight;
+        }
+      } finally {
+        disposeVoice(extra);
+      }
+    }
+    if (contributions.length) poolSpeakers(primary, contributions);
+    return { speaker, samples, prompt, tone: voiceProfile(samples, sampleRate) };
+  } catch (error) {
+    disposeVoice(speaker);
+    throw error;
+  }
+}
+
 let referenceVoice;
+let denoiser;
 
 async function generate({ mode, reference, source, text, exaggeration }, referenceKey) {
   const reuseReference = referenceVoice?.key === referenceKey;
-  const cleanReference = reuseReference ? null : voiceReference(reference, sampleRate);
+  let sections, sourceGain;
+  if (!reuseReference || mode === 'sts') {
+    postStatus('말소리를 찾고 배경 소음을 줄이는 중입니다…');
+    denoiser ??= await Rnnoise.load();
+    if (!reuseReference) {
+      const cleaned = cleanSpeech(reference, denoiser, true);
+      sections = referenceClips(cleaned.audio, sampleRate);
+    }
+    if (mode === 'sts') {
+      const cleaned = cleanSpeech(source, denoiser, false);
+      source = cleaned.audio;
+      sourceGain = cleaned.gain;
+    }
+  }
   const encoder = await session('speech_encoder', '화자 분석');
   const decoder = await session('conditional_decoder', '음성 생성');
   if (!reuseReference) {
     postStatus('기준 음성을 분석하는 중입니다…');
-    const speaker = await encodeVoice(encoder, cleanReference, true);
+    const profile = await analyzeReference(encoder, sections);
     if (referenceVoice) disposeVoice(referenceVoice.speaker);
-    referenceVoice = { key: referenceKey, speaker, samples: cleanReference };
+    referenceVoice = { key: referenceKey, ...profile };
   }
-  const { speaker } = referenceVoice;
+  const { speaker, tone } = referenceVoice;
   const clips = [];
   const segments = [];
   let offset = 0;
+  let pendingGap = 0;
   async function render(tokens, hasNext, pause = 0) {
-    const audio = await decode(decoder, speaker, tokens);
-    const gap = hasNext ? Math.round(sampleRate * pause) : 0;
+    const audio = await decode(decoder, speaker, tokens, tone);
+    if (pendingGap > 0) {
+      const gap = tone?.pause ? pendingGap - edgeSilence(audio, sampleRate, true) : pendingGap;
+      if (gap > 0) {
+        clips.push(new Float32Array(gap));
+        offset += gap;
+      }
+    }
     segments.push({ tokens, offset, length: audio.length });
     clips.push(fadeEdges(audio, sampleRate, offset > 0, hasNext));
-    if (gap) clips.push(new Float32Array(gap));
-    offset += audio.length + gap;
+    offset += audio.length;
+    pendingGap = Math.round(sampleRate * pauseLength(pause, tone?.pause));
+    if (pendingGap && tone?.pause) pendingGap -= edgeSilence(audio, sampleRate, false);
   }
   if (mode === 'tts') {
     const embed = await session('embed_tokens', '문장 분석');
@@ -227,7 +291,7 @@ async function generate({ mode, reference, source, text, exaggeration }, referen
       }
     }
   }
-  return { pcm: concat(clips, Float32Array), segments, referenceKey };
+  return { pcm: concat(clips, Float32Array), segments, referenceKey, sourceGain };
 }
 
 async function scoreVoice(encoder, reference, audio) {
@@ -251,24 +315,30 @@ async function scoreVoice(encoder, reference, audio) {
 async function enhance(generation) {
   const { pcm, segments, referenceKey } = generation;
   if (referenceVoice?.key !== referenceKey) throw new Error('음성을 먼저 생성해 주세요.');
-  const { samples, speaker } = referenceVoice;
+  const { samples, speaker, prompt, tone } = referenceVoice;
   const encoder = await session('speech_encoder', '화자 분석');
   const decoder = await session('conditional_decoder', '음성 생성');
   const dense = compactReference(samples, sampleRate);
-  const alternate = dense === samples ? speaker : await encodeVoice(encoder, dense, true);
+  const targetPitch = pitchProfile(samples, sampleRate);
+  const alternatePrompt = dense.subarray(Math.max(0, dense.length - 6 * sampleRate));
+  const samePrompt = alternatePrompt.buffer === prompt.buffer && alternatePrompt.byteOffset === prompt.byteOffset &&
+    alternatePrompt.length === prompt.length;
+  const alternate = samePrompt ? speaker : await encodeVoice(encoder, samples, alternatePrompt);
   const target = speaker.speaker_embeddings.data;
   let improved = null;
   try {
+    if (alternate !== speaker) alternate.speaker_embeddings.data.set(target);
     for (const [index, { tokens, offset, length }] of segments.entries()) {
       if (length < sampleRate * 0.5) continue;
       postStatus(`음색 비교 중 · ${index + 1}/${segments.length}`);
-      const other = await decode(decoder, alternate, tokens);
+      const other = await decode(decoder, alternate, tokens, tone);
       if (other.length !== length || !other.every(Number.isFinite)) continue;
       fadeEdges(other, sampleRate, index > 0, index + 1 < segments.length);
       const original = pcm.subarray(offset, offset + length);
       const before = await scoreVoice(encoder, target, original);
       const after = await scoreVoice(encoder, target, other);
-      if (Number.isFinite(after) && after > before) {
+      if (Number.isFinite(after) && after > before &&
+          preservesPitch(targetPitch, pitchProfile(original, sampleRate), pitchProfile(other, sampleRate))) {
         improved ??= pcm.slice();
         improved.set(other, offset);
       }
@@ -299,7 +369,11 @@ function adjustTempo(pcm, speed) {
   return Float32Array.from({ length: produced }, (_, index) => stereo[index * 2]);
 }
 
-function encodeMp3(pcm) {
+function encodeMp3(pcm, sourceGain) {
+  // Suppress decoder artifacts in pauses only when the input timing still matches.
+  if (sourceGain && Math.abs(pcm.length / sampleRate - sourceGain.length / 100) < 0.15) {
+    pcm = applySpeechEnvelope(pcm, sourceGain);
+  }
   const encoder = new Mp3Encoder(1, sampleRate, 128);
   const scale = peakScale(pcm);
   const parts = [];
@@ -325,7 +399,7 @@ self.onmessage = async ({ data }) => {
       if (!lastGeneration) throw new Error('음성을 먼저 생성해 주세요.');
       if (lastGeneration.improved === undefined) lastGeneration.improved = await enhance(lastGeneration);
       if (!lastGeneration.improved) return self.postMessage({ unchanged: true });
-      const audio = encodeMp3(adjustTempo(lastGeneration.improved, lastGeneration.speed));
+      const audio = encodeMp3(adjustTempo(lastGeneration.improved, lastGeneration.speed), lastGeneration.sourceGain);
       self.postMessage({ audio }, [audio.buffer]);
       return;
     }
@@ -340,7 +414,7 @@ self.onmessage = async ({ data }) => {
       lastGeneration = { key, ...result };
     }
     lastGeneration.speed = data.mode === 'tts' ? data.speed : 1;
-    const audio = encodeMp3(adjustTempo(lastGeneration.pcm, lastGeneration.speed));
+    const audio = encodeMp3(adjustTempo(lastGeneration.pcm, lastGeneration.speed), lastGeneration.sourceGain);
     self.postMessage({ audio }, [audio.buffer]);
   } catch (error) {
     console.error(error);

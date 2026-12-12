@@ -27,7 +27,8 @@ jobs:
       - name: 브라우저 모델과 웹 파일 빌드
         run: |
           npm install --prefix "$RUNNER_TEMP/voice-web" --no-audit --no-fund --no-package-lock --ignore-scripts \
-            onnxruntime-web@1.31.1 @huggingface/tokenizers@0.2.0 @breezystack/lamejs@1.2.7 soundtouchjs@0.3.0
+            onnxruntime-web@1.31.1 @huggingface/tokenizers@0.2.0 @breezystack/lamejs@1.2.7 soundtouchjs@0.3.0 \
+            @shiguredo/rnnoise-wasm@2025.1.5
           python3 -m venv "$RUNNER_TEMP/voice-python"
           "$RUNNER_TEMP/voice-python/bin/python" -m pip install --disable-pip-version-check \
             numpy==1.26.4 onnx==1.23.2 onnx-ir==0.2.1 onnxruntime==1.32.0 safetensors==0.5.3

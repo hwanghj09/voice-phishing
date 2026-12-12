@@ -94,7 +94,7 @@ def build_model(name, spec, destination, model_source):
 
 
 def build(output, node_modules, model_source):
-    model_dir = f"models-{MODEL_REVISION[:12]}-q4-speaker"
+    model_dir = f"models-{MODEL_REVISION[:12]}-q4-speaker-v2"
     models = output / model_dir
     vendor = output / "vendor"
     models.mkdir(parents=True, exist_ok=True)
@@ -119,6 +119,7 @@ def build(output, node_modules, model_source):
         "@huggingface/tokenizers": ["dist/tokenizers.min.mjs"],
         "@breezystack/lamejs": ["dist/lamejs.js"],
         "soundtouchjs": ["dist/soundtouch.js"],
+        "@shiguredo/rnnoise-wasm": ["dist/rnnoise.js"],
     }
     for package, files in browser_files.items():
         for relative in files:
@@ -130,6 +131,7 @@ def build(output, node_modules, model_source):
             shutil.copyfile(license_file, vendor / f"{package.split('/')[-1]}-LICENSE.txt")
 
     licenses = {
+        "rnnoise": "https://raw.githubusercontent.com/xiph/rnnoise/70f1d256acd4b34a572f999a05c87bf00b67730d/COPYING",
         "onnxruntime-web": "https://raw.githubusercontent.com/microsoft/onnxruntime/6af1a932e2286d5c58166085d24c68783033edee/LICENSE",
         "chatterbox": "https://raw.githubusercontent.com/resemble-ai/chatterbox/master/LICENSE",
     }
@@ -142,6 +144,7 @@ def build(output, node_modules, model_source):
         "Tokenizers: https://www.npmjs.com/package/@huggingface/tokenizers/v/0.2.0\n"
         "LAME.js: https://www.npmjs.com/package/@breezystack/lamejs/v/1.2.7\n"
         "SoundTouchJS: https://www.npmjs.com/package/soundtouchjs/v/0.3.0\n"
+        "RNNoise: https://www.npmjs.com/package/@shiguredo/rnnoise-wasm/v/2025.1.5\n"
         "Chatterbox model (MIT): " + MODEL_URL.split("/resolve/")[0] + "\n"
         "V3 speaker weights (MIT): " + SPEAKER_SOURCE + "\n",
         encoding="utf-8",

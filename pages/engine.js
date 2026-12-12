@@ -1,4 +1,5 @@
-const sampleRate = 24000;
+// RNNoise operates on 48 kHz mono. The worker resamples after denoising.
+const sampleRate = 48000;
 
 async function readAudio(file, minimum) {
   const bytes = await file.arrayBuffer();

@@ -45,7 +45,7 @@ def _speaker_nodes(graph, samples, weights, projection):
                 inputs.append(arg)
             else:
                 key = f"ve_{name}_{i}"
-                value = arg if isinstance(arg, np.ndarray) else np.asarray(arg, dtype=np.int64)
+                value = np.asarray(arg)
                 graph.initializer.append(numpy_helper.from_array(value, key))
                 inputs.append(key)
         out = f"ve_{name}"
@@ -74,6 +74,19 @@ def _speaker_nodes(graph, samples, weights, projection):
     padded = op("Pad", "pad", frames, [0, 0, 160, 0])
     state = op("Gather", "windows", padded, indices)
 
+    # Weight the overlapping LSTM windows by active time. Count each actual
+    # 10 ms frame just once for confidence, excluding any end padding.
+    energy = op("ReduceSum", "energy", frames, [1], keepdims=0)
+    average = op("ReduceMean", "average", energy, [0], keepdims=0)
+    relative = op("Mul", "relative", average, np.float32(0.04))
+    floor = op("Max", "floor", relative, np.float32(1e-5))
+    active = op("Greater", "active", energy, floor)
+    mask = op("Cast", "mask", active, to=TensorProto.FLOAT)
+    extended = op("Pad", "extended", mask, [0, 160])
+    activity = op("Gather", "activity", extended, indices)
+    support = op("ReduceMean", "support", activity, [0], keepdims=0)
+    weights_per_window = op("Unsqueeze", "weights", support, [1])
+
     def gates(key):
         # PyTorch orders gates i,f,g,o. ONNX orders them i,o,f,c.
         i, f, g, o = np.split(weights[key], 4)
@@ -89,16 +102,18 @@ def _speaker_nodes(graph, samples, weights, projection):
     projected = op("Gemm", "projected", hidden, weights["proj.weight"], weights["proj.bias"], transB=1)
     positive = op("Relu", "positive", projected)
     embeddings = op("LpNormalization", "partials", positive, axis=1)
-    mean = op("ReduceMean", "mean", embeddings, [0], keepdims=1)
+    supported = op("Mul", "supported", embeddings, weights_per_window)
+    mean = op("ReduceMean", "mean", supported, [0], keepdims=1)
     speaker = op("LpNormalization", "speaker", mean, axis=1)
     token = op("MatMul", "token", speaker, projection.T)
-    # Short recordings gave less reliable T3 conditioning. Preserve the
-    # original bias for <=3 windows and reach full strength at seven.
+    # A clean three-second take still contributes. Full strength requires
+    # at least six partials and three seconds of active speech.
     count = op("Size", "count", starts)
-    extra = op("Sub", "extra", count, 3)
-    bounded = op("Clip", "bounded", extra, 0, 4)
-    scale = op("Cast", "strength", bounded, to=TensorProto.FLOAT)
-    confidence = op("Mul", "confidence", scale, np.array(0.25, dtype=np.float32))
+    partials = op("Cast", "count_float", count, to=TensorProto.FLOAT)
+    coverage = op("Div", "coverage", partials, np.float32(6))
+    active_count = op("ReduceSum", "active_count", mask, [0], keepdims=0)
+    duration = op("Div", "duration", active_count, np.float32(300))
+    confidence = op("Min", "confidence", coverage, duration, np.float32(1))
     weighted = op("Mul", "weighted", token, confidence)
     prompt = op("Add", "prompt", weighted, "/inner/Expand_output_0")
     return nodes, prompt
@@ -161,7 +176,13 @@ def _verify_speaker(model, bias):
     np.testing.assert_array_equal(first[3], second[3])
     short = tone[:, :84000]
     features, = session.run(["audio_features"], {"audio_values": short, "speaker_values": short})
-    np.testing.assert_array_equal(features[0, 0], bias)
+    if not np.isfinite(features).all() or np.allclose(features[0, 0], bias):
+        raise ValueError("Short active references lost the T3 speaker token")
+    sparse = short.copy()
+    sparse[:, 12000:] = 0
+    reduced, = session.run(["audio_features"], {"audio_values": short, "speaker_values": sparse})
+    if not np.linalg.norm(reduced[0, 0] - bias) < np.linalg.norm(features[0, 0] - bias):
+        raise ValueError("Inactive frames inflated speaker confidence")
     tokens, = session.run(["audio_tokens"], {"audio_values": tone[:, :192000], "speaker_values": tone})
     if tokens.shape != (1, 200):
         raise ValueError("Eight-second source truncated during voice conversion")
