@@ -45,7 +45,8 @@ def _speaker_nodes(graph, samples, weights, projection):
                 inputs.append(arg)
             else:
                 key = f"ve_{name}_{i}"
-                value = np.asarray(arg)
+                # ONNX shape and axis inputs require int64, even on Windows with NumPy 1.x.
+                value = np.asarray(arg, dtype=np.int64 if isinstance(arg, (int, list)) else None)
                 graph.initializer.append(numpy_helper.from_array(value, key))
                 inputs.append(key)
         out = f"ve_{name}"

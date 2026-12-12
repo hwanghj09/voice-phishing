@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applySpeechEnvelope, cleanSpeech, compactReference, edgeSilence, matchTone, normalizeKorean, pauseLength, peakScale,
-  pitchProfile, poolSpeakers, preservesPitch,
+  pitchProfile, pitchShift, poolSpeakers, preservesPitch,
   quietCuts, referenceClips, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
 } from './quality.js';
 
@@ -160,6 +160,12 @@ test('tone matching moves band balance toward the reference while retaining time
   const error = audio => voiceProfile(audio, rate).bands.reduce((sum, value, i) => sum + Math.abs(value - target.bands[i]), 0);
   const power = audio => audio.reduce((sum, sample) => sum + sample ** 2, 0) / audio.length;
   assert.ok(error(result) < error(original));
+  const balanced = matchTone(original, rate, target, 'balanced');
+  const strong = matchTone(original, rate, target, 'strong');
+  assert.ok(error(strong) < error(balanced) && error(balanced) < error(result));
+  assert.equal(strong.length, original.length);
+  assert.ok(Math.abs(power(strong) / power(original) - 1) < 1e-5);
+  assert.deepEqual(matchTone(original, rate, target, 'original'), result);
   assert.ok(Math.abs(power(result) / power(original) - 1) < 1e-5);
   assert.equal(result.length, original.length);
   assert.deepEqual(original, sound(0.1, 0.3));
@@ -211,6 +217,20 @@ test('emphasis follows reference dynamics without raising silent frames or chang
   }
 });
 
+test('conversion strength limits pitch correction and skips unreliable estimates', () => {
+  const target = { center: 90, range: 3 };
+  const lower = { center: 88, range: 4 };
+  assert.equal(pitchShift(target, lower, 'original'), 0);
+  assert.equal(pitchShift(target, lower, 'balanced'), 1);
+  assert.equal(pitchShift(lower, target, 'strong'), -1.6);
+  assert.equal(pitchShift(target, { ...lower, center: 80 }, 'strong'), 2.5);
+  assert.equal(pitchShift(target, { ...lower, center: 100 }, 'balanced'), -1.5);
+  for (const bad of [null, { ...lower, range: 11 }, { ...lower, center: NaN }, { ...lower, center: 89.8 }]) {
+    assert.equal(pitchShift(target, bad, 'strong'), 0);
+    assert.equal(pitchShift(bad, target, 'balanced'), 0);
+  }
+});
+
 test('pitch comparison catches changes in register and range while tolerating unvoiced clips', () => {
   const rate = 24000;
   function profile(low, high) {
@@ -223,6 +243,7 @@ test('pitch comparison catches changes in register and range while tolerating un
   const original = profile(120, 150);
   const silence = pitchProfile(new Float32Array(rate), rate);
   assert.equal(silence, null);
+  assert.ok(Math.abs(profile(235, 235).center - 12 * Math.log2(235)) < 0.05);
   assert.ok(Math.abs(original.range - 12 * Math.log2(150 / 120)) < 0.2);
   assert.equal(preservesPitch(original, original, profile(240, 300)), false);
   assert.equal(preservesPitch(original, original, profile(150, 150)), false);

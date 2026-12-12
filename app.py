@@ -67,6 +67,7 @@ async def generate(
     source: UploadFile | None = File(None),
     exaggeration: float = Form(0.5, ge=0.3, le=0.7),
     speed: float = Form(1.0, ge=0.85, le=1.15),
+    strength: Literal["original", "balanced", "strong"] = Form("balanced"),
 ):
     if not consent:
         raise HTTPException(422, "모든 화자의 사용 동의를 확인해 주세요.")
@@ -83,7 +84,7 @@ async def generate(
         async with generation_slot:
             generated = await asyncio.to_thread(
                 voice_model.generate, mode, reference_part, text, source_part,
-                exaggeration=exaggeration, speed=speed,
+                exaggeration=exaggeration, speed=speed, strength=strength,
             )
     except voice_model.InvalidAudio as exc:
         raise HTTPException(422, str(exc)) from exc

@@ -346,7 +346,10 @@ export function pitchProfile(samples, rate) {
     for (let lag = minLag; lag <= maxLag; lag++) {
       const peak = correlation[lag];
       if (peak >= threshold && peak > correlation[lag - 1] && peak >= correlation[lag + 1]) {
-        pitches.push(12 * Math.log2(hz / lag));
+        // Interpolate the peak so one sample of lag cannot trigger a pitch shift.
+        const left = peak - correlation[lag - 1], right = peak - correlation[lag + 1];
+        const offset = 0.5 * (left - right) / (left + right);
+        pitches.push(12 * Math.log2(hz / (lag + offset)));
         break;
       }
     }
@@ -363,6 +366,17 @@ export function preservesPitch(target, before, after) {
   // Allow one semitone of variation between takes of the same utterance.
   return ['center', 'range'].every(key =>
     Math.abs(target[key] - after[key]) <= Math.abs(target[key] - before[key]) + 1);
+}
+
+// Move the whole utterance by one interval, preserving its pitch contour.
+// A wide spread can indicate octave jumps or multiple voices.
+export function pitchShift(target, current, strength) {
+  if (strength === 'original' || !target || !current || target.range > 9 || current.range > 9) return 0;
+  const gap = target.center - current.center;
+  if (!Number.isFinite(gap) || Math.abs(gap) < 0.5) return 0;
+  const strong = strength === 'strong';
+  const limit = strong ? 2.5 : 1.5;
+  return Math.max(-limit, Math.min(limit, gap * (strong ? 0.8 : 0.5)));
 }
 
 // Broad bands avoid following individual harmonics or specific vowels.
@@ -443,15 +457,16 @@ export function edgeSilence(samples, rate, leading) {
   return quiet;
 }
 
-export function matchTone(samples, rate, target) {
+export function matchTone(samples, rate, target, strength = 'original') {
   if (!target) return samples;
   const current = voiceProfile(samples, rate);
   if (!current) return samples;
   const result = samples.slice();
+  const limit = strength === 'strong' ? 4 : strength === 'balanced' ? 3 : 2;
   for (const [i, frequency] of toneBands.entries()) {
     const difference = target.bands[i] - current.bands[i];
     if (Math.abs(difference) < 0.5) continue;
-    const db = Math.max(-2, Math.min(2, difference * 0.5));
+    const db = Math.max(-limit, Math.min(limit, difference * limit / 4));
     const gain = 10 ** (db / 20) - 1;
     const band = bandpass(samples, rate, frequency);
     for (let j = 0; j < result.length; j++) result[j] += gain * band[j];

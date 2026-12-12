@@ -225,7 +225,72 @@ def voice_profile(samples, rate):
     return VoiceProfile(bands, pause, float(contrast), levels.tolist())
 
 
-def match_tone(waveform, rate, target):
+def pitch_center(samples, rate):
+    """Median pitch in semitones, using the same 50 ms voiced frames as Pages."""
+    import numpy as np
+
+    stride = max(1, round(rate / 6000))
+    hz = rate / stride
+    size = round(hz * 0.05)
+    if len(samples) < size * stride:
+        return None
+    down = samples[:len(samples) // stride * stride].reshape(-1, stride).mean(axis=1)
+    frames = np.lib.stride_tricks.sliding_window_view(down, size)[::size // 2]
+    frames = frames - frames.mean(axis=1, keepdims=True)
+    frames = frames[np.mean(frames ** 2, axis=1) >= 0.002 ** 2]
+    if len(frames) < 8:
+        return None
+    first, last = math.floor(hz / 450), math.ceil(hz / 65)
+    correlation = np.empty((len(frames), last - first + 3))
+    for i, lag in enumerate(range(first - 1, last + 2)):
+        left, right = frames[:, lag:], frames[:, :-lag]
+        power = np.sum(left ** 2 + right ** 2, axis=1)
+        correlation[:, i] = 2 * np.sum(left * right, axis=1) / power
+    peaks = correlation[:, 1:-1]
+    threshold = np.maximum(0.7, 0.9 * correlation.max(axis=1, keepdims=True))
+    valid = (peaks >= threshold) & (peaks > correlation[:, :-2]) & (peaks >= correlation[:, 2:])
+    voiced = np.flatnonzero(valid.any(axis=1))
+    if len(voiced) < 8:
+        return None
+    index = valid[voiced].argmax(axis=1)
+    peak = peaks[voiced, index]
+    left = peak - correlation[voiced, index]
+    right = peak - correlation[voiced, index + 2]
+    lags = first + index + 0.5 * (left - right) / (left + right)
+    pitches = np.sort(12 * np.log2(hz / lags))
+    if pitches[int(len(lags) * 0.8)] - pitches[int(len(lags) * 0.2)] > 9:
+        return None
+    return float(pitches[len(lags) // 2])
+
+
+def match_pitch(waveform, rate, reference, strength):
+    import numpy as np
+    import torch
+
+    if strength == "original":
+        return waveform
+    target = pitch_center(reference, UPLOAD_RATE)
+    samples = waveform[0].cpu().numpy()
+    current = pitch_center(samples, rate)
+    if target is None or current is None or abs(target - current) < 0.5:
+        return waveform
+    weight, limit = (0.8, 2.5) if strength == "strong" else (0.5, 1.5)
+    shift = np.clip((target - current) * weight, -limit, limit)
+    shifted_rate = round(rate * 2 ** (shift / 12))
+    # Flush the tempo filter with silence and retain the original pause timeline.
+    filters = (f"apad=pad_len={rate // 4},asetrate={shifted_rate},aresample={rate},"
+               f"atempo={rate / shifted_rate},atrim=end_sample={len(samples)}")
+    output = run_ffmpeg([
+        "-protocol_whitelist", "pipe", "-f", "f32le", "-ar", str(rate), "-ac", "1",
+        "-i", "pipe:0", "-af", filters, "-f", "f32le", "pipe:1",
+    ], samples.astype("<f4", copy=False).tobytes())
+    shifted = np.frombuffer(output, dtype="<f4")
+    if len(shifted) != len(samples) or not np.isfinite(shifted).all():
+        return waveform
+    return torch.from_numpy(shifted.copy()).unsqueeze(0)
+
+
+def match_tone(waveform, rate, target, strength="original"):
     import numpy as np
     import torch
 
@@ -236,10 +301,11 @@ def match_tone(waveform, rate, target):
     if current is None:
         return waveform
     result = samples.copy()
+    limit = {"original": 2, "balanced": 3, "strong": 4}[strength]
     for frequency, difference in zip(TONE_BANDS, np.subtract(target.bands, current.bands)):
         if abs(difference) < 0.5:
             continue
-        db = np.clip(difference * 0.5, -2, 2)
+        db = np.clip(difference * limit / 4, -limit, limit)
         result += (10 ** (db / 20) - 1) * bandpass(samples, rate, frequency)
     difference = target.contrast - current.contrast
     if current.contrast >= 2 and abs(difference) >= 1:
@@ -352,7 +418,7 @@ def load_model(mode):
     return model_class.from_local(MODEL_DIR, device)
 
 
-def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0):
+def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0, strength="balanced"):
     if not available(mode):
         raise ModelUnavailable("이 모드에 필요한 로컬 모델 파일 또는 FFmpeg가 준비되지 않았습니다.")
 
@@ -398,7 +464,8 @@ def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0):
                     model.set_target_voice(str(reference_path))
                     if sections:
                         enrich_speaker(model, mode, sections, len(samples))
-                    waveform = match_tone(model.generate(str(source_path)), model.sr, tone)
+                    waveform = match_pitch(model.generate(str(source_path)), model.sr, samples, strength)
+                    waveform = match_tone(waveform, model.sr, tone, strength)
                     if abs(waveform.shape[-1] / model.sr - len(source_gain) / 100) < 0.15:
                         masked = apply_speech_envelope(waveform[0].cpu().numpy(), source_gain)
                         waveform = torch.from_numpy(masked).unsqueeze(0)
