@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, comparisonRanges, edgeSilence,
+  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, comparisonRanges, decoderPrompts, edgeSilence,
   matchTone, normalizeKorean, pauseLength, peakScale,
   pitchProfile, pitchShift, poolSpeakers, preservesPitch,
-  quietCuts, referenceClips, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
+  quietCuts, referenceClips, representativePrompt, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
 } from './quality.js';
 
 test('noise suppression flushes the delayed tail, retains pauses and isolates recordings', () => {
@@ -71,6 +71,33 @@ test('finds speech after a quiet lead-in and detects an empty reference', () => 
   assert.ok(reference.length >= rate * 9 && reference.length <= rate * 10);
   assert.ok(reference.some(sample => Math.abs(sample) > 0.1));
   assert.throws(() => voiceReference(new Float32Array(3 * rate), rate));
+});
+
+test('the decoder can choose a representative alternate take for enhancement', async () => {
+  const rate = 1000;
+  const recording = new Float32Array(10 * rate).fill(0.3);
+  recording.fill(0, 8 * rate, 8.5 * rate);
+  const choices = decoderPrompts(recording, rate);
+  assert.equal(choices.length, 3);
+  assert.equal(choices[0].byteOffset, 0);
+  assert.ok(choices.every(x => x.length <= 6 * rate));
+  const winner = await representativePrompt(choices.slice(1), async clip => clip === choices[1] ? 0.93 : 0.81);
+  assert.equal(winner, choices[1]);
+  assert.equal(await representativePrompt(choices, async () => NaN), choices[0]);
+  assert.equal(await representativePrompt(choices, async () => 0.8), choices[0]);
+});
+
+test('prompt selection skips redundant probes and rejects clipped or mostly quiet alternatives', async () => {
+  const rate = 1000;
+  const short = new Float32Array(6 * rate).fill(0.3);
+  assert.equal(await representativePrompt(decoderPrompts(short, rate), assert.fail), short);
+  for (const tail of [0, 1]) {
+    const recording = new Float32Array(10 * rate).fill(tail);
+    recording.set(short);
+    const choices = decoderPrompts(recording, rate);
+    assert.equal(choices.length, 1);
+    assert.deepEqual(choices[0], short);
+  }
 });
 
 test('cuts converted speech at the nearby pause without dropping samples', () => {
@@ -213,6 +240,10 @@ test('emphasis follows reference dynamics without raising silent frames or chang
     const result = matchTone(original, rate, target);
     const distance = audio => Math.abs(voiceProfile(audio, rate).contrast - target.contrast);
     assert.ok(distance(result) < distance(original));
+    const emphasis = matchTone(original, rate, target, 'emphasis');
+    const shifted = { ...target, bands: target.bands.map(db => db + 8) };
+    assert.deepEqual(matchTone(original, rate, shifted, 'emphasis'), emphasis);
+    assert.ok(distance(emphasis) < distance(original));
     assert.equal(result.length, original.length);
     assert.equal(Math.abs(result[rate * 0.9]), 0);
   }

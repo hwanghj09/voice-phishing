@@ -4,9 +4,9 @@ import { Mp3Encoder } from './vendor/lamejs.js';
 import { SimpleFilter, SoundTouch } from './vendor/soundtouch.js';
 import { Rnnoise } from './vendor/rnnoise.js';
 import {
-  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, edgeSilence, fadeEdges, matchTone,
+  applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, decoderPrompts, edgeSilence, fadeEdges, matchTone,
   pauseLength, peakScale, pitchProfile, pitchShift, poolSpeakers, preservesPitch, quietCuts,
-  referenceClips, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
+  referenceClips, representativePrompt, speakerSimilarity, speechGroups, voiceProfile,
 } from './quality.js';
 
 const sampleRate = 24000;
@@ -186,7 +186,7 @@ async function encodeVoice(encoder, samples, prompt = samples) {
 }
 
 async function analyzeReference(encoder, [samples, ...sections]) {
-  const prompt = samples.length > 6 * sampleRate ? voiceReference(samples, sampleRate, 6) : samples;
+  const [prompt, ...alternatives] = decoderPrompts(samples, sampleRate);
   const speaker = await encodeVoice(encoder, samples, prompt);
   const primary = speaker.speaker_embeddings.data;
   const contributions = [];
@@ -215,7 +215,7 @@ async function analyzeReference(encoder, [samples, ...sections]) {
       }
     }
     if (contributions.length) poolSpeakers(primary, contributions);
-    return { speaker, samples, prompt, tone: voiceProfile(samples, sampleRate) };
+    return { speaker, samples, prompt, alternatives, tone: voiceProfile(samples, sampleRate) };
   } catch (error) {
     disposeVoice(speaker);
     throw error;
@@ -298,15 +298,18 @@ async function generate({ mode, reference, source, text, exaggeration }, referen
 async function scoreVoice(encoder, reference, audio) {
   const clip = audio.subarray(0, 10 * sampleRate);
   const input = speechTensor(clip);
+  // The token branch is independent of the speaker embedding.
+  const prompt = speechTensor(clip.subarray(0, sampleRate / 2));
   try {
     const { speaker_embeddings: embedding } = await encoder.run(
-      { audio_values: input, speaker_values: input }, ['speaker_embeddings']);
+      { audio_values: prompt, speaker_values: input }, ['speaker_embeddings']);
     try {
       return speakerSimilarity(reference, embedding.data);
     } finally {
       embedding.dispose();
     }
   } finally {
+    prompt.dispose();
     input.dispose();
   }
 }
@@ -316,16 +319,22 @@ async function scoreVoice(encoder, reference, audio) {
 async function enhance(generation) {
   const { pcm, segments, referenceKey } = generation;
   if (referenceVoice?.key !== referenceKey) throw new Error('음성을 먼저 생성해 주세요.');
-  const { samples, speaker, prompt, tone } = referenceVoice;
+  const { samples, speaker, prompt, alternatives, tone } = referenceVoice;
   const encoder = await session('speech_encoder', '화자 분석');
   const decoder = await session('conditional_decoder', '음성 생성');
-  const dense = compactReference(samples, sampleRate);
   const targetPitch = referencePitch();
-  const alternatePrompt = dense.subarray(Math.max(0, dense.length - 6 * sampleRate));
-  const samePrompt = alternatePrompt.buffer === prompt.buffer && alternatePrompt.byteOffset === prompt.byteOffset &&
-    alternatePrompt.length === prompt.length;
-  const alternate = samePrompt ? speaker : await encodeVoice(encoder, samples, alternatePrompt);
   const target = speaker.speaker_embeddings.data;
+  if (!referenceVoice.alternatePrompt) {
+    postStatus('기준 녹음에서 화자 특징이 잘 드러나는 구간을 비교하고 있습니다…');
+    const dense = compactReference(samples, sampleRate);
+    const tail = dense.subarray(Math.max(0, dense.length - 6 * sampleRate));
+    const choices = [tail, ...alternatives].filter((clip, i, all) =>
+      !sameClip(clip, prompt) && all.findIndex(other => sameClip(clip, other)) === i);
+    referenceVoice.alternatePrompt = choices.length
+      ? await representativePrompt(choices, clip => scoreVoice(encoder, target, clip)) : prompt;
+  }
+  const alternatePrompt = referenceVoice.alternatePrompt;
+  const alternate = alternatePrompt === prompt ? speaker : await encodeVoice(encoder, samples, alternatePrompt);
   let improved = null;
   try {
     if (alternate !== speaker) alternate.speaker_embeddings.data.set(target);
@@ -336,10 +345,13 @@ async function enhance(generation) {
       if (other.length !== length || !other.every(Number.isFinite)) continue;
       fadeEdges(other, sampleRate, index > 0, index + 1 < segments.length);
       const original = pcm.subarray(offset, offset + length);
+      if (!preservesPitch(targetPitch, pitchProfile(original, sampleRate), pitchProfile(other, sampleRate))) continue;
+      // For a single converted utterance, compare the finished takes in
+      // prepareOutput. Raw decoder scores can reverse after correction.
+      if (generation.mode === 'sts' && segments.length === 1) return other;
       const before = await scoreVoice(encoder, target, original);
       const after = await scoreVoice(encoder, target, other);
-      if (Number.isFinite(after) && after > before &&
-          preservesPitch(targetPitch, pitchProfile(original, sampleRate), pitchProfile(other, sampleRate))) {
+      if (Number.isFinite(after) && after > before) {
         improved ??= pcm.slice();
         improved.set(other, offset);
       }
@@ -353,6 +365,10 @@ async function enhance(generation) {
 function referencePitch() {
   if (referenceVoice.pitch === undefined) referenceVoice.pitch = pitchProfile(referenceVoice.samples, sampleRate);
   return referenceVoice.pitch;
+}
+
+function sameClip(first, second) {
+  return first.buffer === second.buffer && first.byteOffset === second.byteOffset && first.length === second.length;
 }
 
 function adjustPlayback(pcm, speed, semitones = 0) {
@@ -379,7 +395,7 @@ function adjustPlayback(pcm, speed, semitones = 0) {
 
 function convertTone(pcm, sourceGain, strength, shift) {
   pcm = adjustPlayback(pcm, 1, shift);
-  pcm = matchTone(pcm, sampleRate, referenceVoice.tone, strength);
+  if (strength !== 'unfiltered') pcm = matchTone(pcm, sampleRate, referenceVoice.tone, strength);
   // Suppress decoder artifacts in pauses only when the input timing still matches.
   if (sourceGain && Math.abs(pcm.length / sampleRate - sourceGain.length / 100) < 0.15) {
     pcm = applySpeechEnvelope(pcm, sourceGain);
@@ -396,13 +412,24 @@ async function prepareOutput(generation, enhanced = false) {
 
   const pitch = strength === 'original' ? null : pitchProfile(pcm, sampleRate);
   const shift = level => pitch ? pitchShift(referencePitch(), pitch, level) : 0;
-  const render = level => level === 'toneOnly'
-    ? convertTone(pcm, sourceGain, 'strong', 0)
-    : convertTone(pcm, sourceGain, level, shift(level));
-  if (strength !== 'auto') return render(strength);
+  function render(level) {
+    if (level === 'toneOnly') return convertTone(pcm, sourceGain, 'strong', 0);
+    if (level === 'unfiltered' || level === 'emphasis') return convertTone(pcm, sourceGain, level, 0);
+    return convertTone(pcm, sourceGain, level, shift(level));
+  }
+  if (strength !== 'auto') {
+    const output = render(strength);
+    if (!enhanced || generation.segments.length !== 1) return output;
+    const encoder = await session('speech_encoder', '화자 분석');
+    const target = referenceVoice.speaker.speaker_embeddings.data;
+    const before = await scoreVoice(encoder, target, await prepareOutput(generation));
+    const after = await scoreVoice(encoder, target, output);
+    return Number.isFinite(after) && after > before ? output : null;
+  }
 
   const candidates = ['balanced', 'original', 'strong'];
   if (shift('strong')) candidates.push('toneOnly');
+  if (referenceVoice.tone) candidates.push('unfiltered', 'emphasis');
   const encoder = await session('speech_encoder', '화자 분석');
   const target = referenceVoice.speaker.speaker_embeddings.data;
   postStatus('보정한 음성과 기준 녹음의 화자 유사도를 비교하고 있습니다…');

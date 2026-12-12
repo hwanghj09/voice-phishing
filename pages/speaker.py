@@ -175,6 +175,9 @@ def _verify_speaker(model, bias):
     np.testing.assert_array_equal(first[0][:, 1:], second[0][:, 1:])
     np.testing.assert_array_equal(first[1], second[1])
     np.testing.assert_array_equal(first[3], second[3])
+    # Similarity probes can skip most of the unrelated speech-token input.
+    probe, = session.run(["speaker_embeddings"], {"audio_values": tone[:, :12000], "speaker_values": tone})
+    np.testing.assert_allclose(probe, first[2], rtol=1e-5, atol=1e-6)
     short = tone[:, :84000]
     features, = session.run(["audio_features"], {"audio_values": short, "speaker_values": short})
     if not np.isfinite(features).all() or np.allclose(features[0, 0], bias):

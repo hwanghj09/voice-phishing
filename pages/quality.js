@@ -177,7 +177,7 @@ export function cleanSpeech(samples, rnnoise, isReference) {
   return { audio: cleaned, gain };
 }
 
-function selectClips(samples, rate, maxSeconds, includeSections) {
+function selectClips(samples, rate, maxSeconds, selection) {
   const frameSize = Math.round(rate * 0.02);
   const power = [];
   const saturated = [];
@@ -227,6 +227,21 @@ function selectClips(samples, rate, maxSeconds, includeSections) {
   }
 
   const clips = [extract(best, best + window)];
+  if (selection === 'prompts' && highest > 0) {
+    // Keep the densest take as a fallback. Try up to two other parts of
+    // the recording, excluding quiet, clipped and nearly identical windows.
+    const separation = Math.ceil(0.5 * rate / frameSize);
+    const starts = [best];
+    const last = activity.length - window;
+    for (const start of [0, last, Math.round(last / 2)]) {
+      if (starts.length >= 3) break;
+      if (starts.some(previous => Math.abs(start - previous) < separation)) continue;
+      const region = scores.slice(start, start + window);
+      if (region.includes(-1) || region.reduce((sum, n) => sum + n, 0) < highest * 0.8) continue;
+      clips.push(extract(start, start + window));
+      starts.push(start);
+    }
+  }
   // Use disjoint sections for speaker analysis. A quiet or distorted tail
   // must not dilute a clean prompt, even when the recording is long.
   function addSections(first, last) {
@@ -240,7 +255,7 @@ function selectClips(samples, rate, maxSeconds, includeSections) {
       clips.push(extract(begin, end));
     }
   }
-  if (includeSections) {
+  if (selection === 'sections') {
     addSections(0, best);
     addSections(best + window, activity.length);
   }
@@ -248,11 +263,29 @@ function selectClips(samples, rate, maxSeconds, includeSections) {
 }
 
 export function referenceClips(samples, rate) {
-  return selectClips(samples, rate, 10, true);
+  return selectClips(samples, rate, 10, 'sections');
 }
 
 export function voiceReference(samples, rate, maxSeconds = 10) {
-  return selectClips(samples, rate, maxSeconds, false)[0];
+  return selectClips(samples, rate, maxSeconds, 'primary')[0];
+}
+
+export function decoderPrompts(samples, rate) {
+  return samples.length <= 6 * rate ? [samples] : selectClips(samples, rate, 6, 'prompts');
+}
+
+export async function representativePrompt(candidates, score) {
+  let best = candidates[0];
+  if (candidates.length === 1) return best;
+  let highest = -Infinity;
+  for (const clip of candidates) {
+    const similarity = await score(clip);
+    if (Number.isFinite(similarity) && similarity > highest) {
+      best = clip;
+      highest = similarity;
+    }
+  }
+  return best;
 }
 
 // The second decoder prompt can include more speech without lengthening the
@@ -499,10 +532,10 @@ export function matchTone(samples, rate, target, strength = 'original') {
   const current = voiceProfile(samples, rate);
   if (!current) return samples;
   const result = samples.slice();
-  const limit = strength === 'strong' ? 4 : strength === 'balanced' ? 3 : 2;
+  const limit = { emphasis: 0, original: 2, balanced: 3, strong: 4 }[strength];
   for (const [i, frequency] of toneBands.entries()) {
     const difference = target.bands[i] - current.bands[i];
-    if (Math.abs(difference) < 0.5) continue;
+    if (!limit || Math.abs(difference) < 0.5) continue;
     const db = Math.max(-limit, Math.min(limit, difference * limit / 4));
     const gain = 10 ** (db / 20) - 1;
     const band = bandpass(samples, rate, frequency);

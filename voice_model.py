@@ -297,9 +297,9 @@ def match_tone(waveform, rate, target, strength="original"):
     if current is None:
         return waveform
     result = samples.copy()
-    limit = {"original": 2, "balanced": 3, "strong": 4}[strength]
+    limit = {"emphasis": 0, "original": 2, "balanced": 3, "strong": 4}[strength]
     for frequency, difference in zip(TONE_BANDS, np.subtract(target.bands, current.bands)):
-        if abs(difference) < 0.5:
+        if not limit or abs(difference) < 0.5:
             continue
         db = np.clip(difference * limit / 4, -limit, limit)
         result += (10 ** (db / 20) - 1) * bandpass(samples, rate, frequency)
@@ -330,8 +330,10 @@ def conversion_output(model, waveform, reference, tone, source_gain, strength):
             gap = target - current
 
     def render(level):
-        if level == "tone_only":
-            output = match_tone(waveform, rate, tone, "strong")
+        if level == "unfiltered":
+            output = waveform
+        elif level in ("tone_only", "emphasis"):
+            output = match_tone(waveform, rate, tone, "strong" if level == "tone_only" else "emphasis")
         else:
             shifted = match_pitch(waveform, rate, gap, level)
             output = match_tone(shifted, rate, tone, level)
@@ -358,6 +360,8 @@ def conversion_output(model, waveform, reference, tone, source_gain, strength):
     candidates = ["balanced", "original", "strong"]
     if abs(gap) >= 0.5:
         candidates.append("tone_only")
+    if tone is not None:
+        candidates.extend(["unfiltered", "emphasis"])
     best, highest = None, -math.inf
     target_embedding = model.ref_dict["embedding"]
     for level in candidates:
