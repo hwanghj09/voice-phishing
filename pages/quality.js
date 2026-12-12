@@ -90,10 +90,16 @@ function meanPower(samples, start, end) {
 export function voiceReference(samples, rate) {
   const frameSize = Math.round(rate * 0.02);
   const power = [];
+  const saturated = [];
   for (let start = 0; start < samples.length; start += frameSize) {
-    power.push(meanPower(samples, start, Math.min(samples.length, start + frameSize)));
+    const end = Math.min(samples.length, start + frameSize);
+    power.push(meanPower(samples, start, end));
+    let clipped = 0;
+    for (let i = start; i < end; i++) if (Math.abs(samples[i]) >= 0.999) clipped++;
+    saturated.push(clipped > (end - start) * 0.01);
   }
-  const sorted = power.slice().sort((left, right) => left - right);
+  const clean = power.filter((_, i) => !saturated[i]);
+  const sorted = (clean.length ? clean : power.slice()).sort((left, right) => left - right);
   const quiet = sorted[Math.floor(sorted.length * 0.2)];
   const strong = sorted[Math.floor(sorted.length * 0.9)];
   const floor = Math.max(0.0015 ** 2, strong / 120, Math.min(quiet * 5, strong / 7));
@@ -103,17 +109,21 @@ export function voiceReference(samples, rate) {
   }
 
   const window = Math.min(activity.length, Math.floor(10 * rate / frameSize));
-  let score = activity.slice(0, window).reduce((total, active) => total + active, 0);
+  // Prefer intact speech over saturated peaks when the recording is long.
+  const scores = activity.map((active, i) => saturated[i] ? -1 : active);
+  let score = scores.slice(0, window).reduce((total, value) => total + value, 0);
   let highest = score;
   let best = 0;
   for (let end = window; end < activity.length; end += 1) {
-    score += activity[end] - activity[end - window];
+    score += scores[end] - scores[end - window];
     if (score > highest) {
       highest = score;
       best = end - window + 1;
     }
   }
 
+  // If every spoken frame clipped, never select an empty window instead.
+  if (highest <= 0) best = Math.min(activity.length - window, Math.max(0, activity.indexOf(1) - 8));
   const selected = activity.slice(best, best + window);
   const padding = Math.round(rate * 0.16);
   const minimum = Math.min(3 * rate, samples.length);
@@ -125,6 +135,56 @@ export function voiceReference(samples, rate) {
   const clip = samples.subarray(start, end);
   const peak = clip.reduce((highestSample, value) => Math.max(highestSample, Math.abs(value)), 0);
   return peak < 0.2 ? clip.map(value => value * Math.min(3, 0.4 / peak)) : clip;
+}
+
+// The second decoder prompt can include more speech without lengthening the
+// six-second prompt. Leave the source utterance and its pauses untouched.
+export function compactReference(samples, rate) {
+  const step = Math.round(rate * 0.02);
+  const energy = [];
+  for (let start = 0; start + step <= samples.length; start += step) {
+    energy.push(meanPower(samples, start, start + step));
+  }
+  const power = energy.slice().sort((a, b) => a - b);
+  const floor = Math.max(0.0015 ** 2, power[Math.floor(power.length * 0.9)] / 500);
+  const clips = [];
+  let start = 0;
+  let last = -1;
+  for (let i = 0; i < energy.length; i++) {
+    if (energy[i] <= floor) continue;
+    if (last >= 0 && i - last > 20) {
+      clips.push(samples.slice(start, (last + 6) * step));
+      start = (i - 5) * step;
+    }
+    last = i;
+  }
+  if (!clips.length) return samples;
+  clips.push(samples.slice(start));
+  const length = clips.reduce((n, clip) => n + clip.length, 0);
+  if (length < 3 * rate) return samples;
+  const result = new Float32Array(length);
+  let offset = 0;
+  for (const [i, clip] of clips.entries()) {
+    result.set(fadeEdges(clip, rate, i > 0, i < clips.length - 1), offset);
+    offset += clip.length;
+  }
+  return result;
+}
+
+export function speakerSimilarity(reference, candidate) {
+  let dot = 0, a = 0, b = 0;
+  for (let i = 0; i < reference.length; i++) {
+    dot += reference[i] * candidate[i];
+    a += reference[i] ** 2;
+    b += candidate[i] ** 2;
+  }
+  return dot / Math.sqrt(a * b);
+}
+
+export function peakScale(samples) {
+  let peak = 0;
+  for (const value of samples) peak = Math.max(peak, Math.abs(value));
+  return peak > 0.96 ? 0.96 / peak : 1;
 }
 
 export function quietCuts(samples, rate) {

@@ -21,8 +21,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: 한국어 발화 전처리와 실시간 음성 변환 검사
-        run: node --test pages/quality.test.mjs pages/live.test.mjs
+      - name: 한국어 발화 전처리 검사
+        run: node --test pages/quality.test.mjs
 
       - name: 브라우저 모델과 웹 파일 빌드
         run: |

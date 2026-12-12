@@ -36,16 +36,8 @@ async def index():
 
 
 @app.get("/recorder-worklet.js")
-@app.get("/live.js")
-@app.get("/live-worklet.js")
-@app.get("/timbre-worklet.js")
-async def audio_script(request: Request):
-    return FileResponse(Path(__file__).with_name(request.url.path.split("/")[-1]), media_type="text/javascript")
-
-
-@app.get("/live-timbre.bin")
-async def timbre_weights():
-    return FileResponse(Path(__file__).with_name("live-timbre.bin"), media_type="application/octet-stream")
+async def recorder_worklet():
+    return FileResponse(Path(__file__).with_name("recorder-worklet.js"), media_type="text/javascript")
 
 
 @app.get("/api/status")

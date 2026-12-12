@@ -30,8 +30,15 @@ export async function generateInBrowser(payload, report) {
     mode, reference, source, text: String(payload.get('text') || '').trim(),
     speed: Number(payload.get('speed') ?? 1), exaggeration: Number(payload.get('exaggeration') ?? 0.5),
   };
-  worker ||= new Worker(new URL('./inference.js', import.meta.url), { type: 'module' });
+  return run(options, report, source ? [reference.buffer, source.buffer] : [reference.buffer]);
+}
 
+export function enhanceInBrowser(report) {
+  return run({ enhance: true }, report, []);
+}
+
+function run(options, report, transfer) {
+  worker ||= new Worker(new URL('./inference.js', import.meta.url), { type: 'module' });
   return new Promise((resolve, reject) => {
     worker.onerror = () => {
       worker.terminate();
@@ -41,8 +48,9 @@ export async function generateInBrowser(payload, report) {
     worker.onmessage = ({ data }) => {
       if (data.status) report(data.status);
       if (data.error) reject(new Error(data.error));
+      if (data.unchanged) resolve(null);
       if (data.audio) resolve(new Blob([data.audio], { type: 'audio/mpeg' }));
     };
-    worker.postMessage(options, source ? [reference.buffer, source.buffer] : [reference.buffer]);
+    worker.postMessage(options, transfer);
   });
 }

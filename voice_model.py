@@ -7,7 +7,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import struct
 import subprocess
 from tempfile import TemporaryDirectory
 import wave
@@ -52,17 +51,27 @@ def run_ffmpeg(arguments, payload):
 
 
 def trim_reference_edges(pcm, minimum_seconds):
-    """Keep quiet lead-in around speech and preserve the minimum model input."""
+    """Give the model a speech-rich ten-second window with few clipped frames."""
+    import numpy as np
+
     frame_samples = UPLOAD_RATE // 50
     frame_bytes = frame_samples * 2
-    audible_frames = []
-    for offset in range(0, len(pcm), frame_bytes):
-        frame = pcm[offset:offset + frame_bytes]
-        energy = sum(sample * sample for (sample,) in struct.iter_unpack("<h", frame))
-        if energy >= 64 ** 2 * (len(frame) // 2):
-            audible_frames.append(offset)
-    if not audible_frames:
-        return pcm
+    samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32)
+    frames = np.pad(samples, (0, -len(samples) % frame_samples)).reshape(-1, frame_samples)
+    clipped = (np.abs(frames) >= 32735).mean(axis=1) > 0.01
+    energy = np.mean(frames ** 2, axis=1)
+    clean = energy[~clipped]
+    quiet, strong = np.percentile(clean if len(clean) else energy, [20, 90])
+    speech = energy > max(64 ** 2, strong / 120, min(quiet * 5, strong / 7))
+    if speech.sum() < 18:
+        raise InvalidAudio("기준 음성에서 또렷한 소리를 찾기 어렵습니다. 다시 녹음해 주세요.")
+    width = min(len(frames), 500)
+    scores = np.convolve(np.where(clipped, -1, speech), np.ones(width), mode="valid")
+    best = int(scores.argmax())
+    if scores[best] <= 0:
+        best = min(len(frames) - width, max(0, int(speech.argmax()) - 8))
+    audible_frames = np.flatnonzero(speech[best:best + width]) * frame_bytes
+    pcm = pcm[best * frame_bytes:(best + width) * frame_bytes]
 
     padding = 8 * frame_bytes
     minimum_bytes = round(minimum_seconds * UPLOAD_RATE) * 2
@@ -169,11 +178,12 @@ def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0):
         if not waveform.numel() or not torch.isfinite(waveform).all():
             raise RuntimeError("Model returned invalid audio")
         wav = BytesIO()
-        torchaudio.save(wav, waveform.clamp(-1, 1), model.sr, format="wav")
+        waveform = waveform * (0.96 / waveform.abs().max().clamp_min(0.96))
+        torchaudio.save(wav, waveform, model.sr, format="wav")
         arguments = ["-protocol_whitelist", "pipe", "-f", "wav", "-i", "pipe:0"]
         if mode == "tts" and speed != 1.0:
             arguments.extend(["-af", f"atempo={speed:g}"])
-        return run_ffmpeg([*arguments, "-f", "mp3", "pipe:1"], wav.getvalue())
+        return run_ffmpeg([*arguments, "-b:a", "128k", "-f", "mp3", "pipe:1"], wav.getvalue())
 
 
 def download(revision):

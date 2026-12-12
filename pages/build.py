@@ -111,8 +111,7 @@ def build(output, node_modules, model_source):
     inference = inference.replace("./quality.js", f"./quality-{version}.js", 1).replace("./models/", f"./{model_dir}/", 1)
     (output / f"inference-{version}.js").write_text(inference, encoding="utf-8")
     (output / f"quality-{version}.js").write_text(quality, encoding="utf-8")
-    for asset in ("recorder-worklet.js", "live.js", "live-worklet.js", "timbre-worklet.js", "live-timbre.bin"):
-        shutil.copyfile(ROOT / asset, output / asset)
+    shutil.copyfile(ROOT / "recorder-worklet.js", output / "recorder-worklet.js")
     shutil.copyfile(ROOT / "pages/isolate.js", output / "isolate.js")
 
     browser_files = {
