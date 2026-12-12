@@ -7,6 +7,7 @@
 <style>
 :root{color-scheme:dark;font:16px system-ui,sans-serif;background:#111316;color:#f4f5f1;--muted:#b5b9b1;--line:#3a403e;--lime:#d6fc6d}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0}
 main{width:min(860px,calc(100% - 36px));margin:56px auto}
 header{margin:0 0 28px}
@@ -22,6 +23,28 @@ fieldset{margin:0 0 16px;padding:0;border:0;display:flex;flex-wrap:wrap;gap:10px
 legend{margin-bottom:10px;font-weight:650}
 .mode{padding:8px 10px;border:1px solid var(--line);border-radius:8px;display:inline-flex;align-items:center;gap:5px;font-size:.88rem;cursor:pointer}
 .mode:has(input:checked){border-color:var(--lime);color:var(--lime)}
+#modes{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;min-width:0}
+#modes legend{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+#modes .mode{justify-content:center;padding:12px 2px;font-size:clamp(.78rem,3.25vw,.96rem);font-weight:650}
+#modes input{position:absolute;opacity:0;width:1px;height:1px;margin:0}
+#modes .mode:has(:focus-visible){outline:2px solid var(--lime);outline-offset:2px}
+#modes .mode:has(:checked){background:#262f20}
+#live-panel{display:grid;grid-template-columns:1fr 1fr;gap:24px}
+#live-panel>div{min-width:0}
+.monitor-head,.live-slider{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
+.monitor-head h2{margin:0}
+#live-level,.live-slider output{color:var(--lime);font: .92rem ui-monospace,monospace}
+#live-scope{width:100%;display:block;height:108px;border:1px solid var(--line);border-radius:10px;margin:16px 0;background-color:#111615;background-image:linear-gradient(#26302e 1px,transparent 1px),linear-gradient(90deg,#26302e 1px,transparent 1px);background-size:100% 25%,8.3333% 100%}
+#live-panel p{font-size:.9rem}
+#live-toggle{width:100%;margin-top:15px}
+#live-toggle[data-running=true]{background:#ffb6af;color:#3f1411}
+#live-status{min-height:1.55em}
+#live-presets{display:flex;gap:6px;margin-bottom:20px}
+#live-presets button{background:#303634;color:inherit;border:1px solid var(--line);padding:9px 3px;flex:1;font-size:.86rem}
+#live-presets [aria-pressed=true]{border-color:var(--lime);color:var(--lime)}
+.live-slider{font-size:.94rem}
+#live-panel input[type=range]{display:block;width:100%;margin:5px 0 14px;height:28px;accent-color:var(--lime);cursor:pointer}
+#live-panel input[type=range]:last-child{margin-bottom:0}
 input[type=radio],input[type=checkbox]{accent-color:var(--lime)}
 textarea{display:block;width:100%;margin-top:8px;resize:vertical;padding:12px;border:1px solid var(--line);border-radius:10px;background:#131618;color:inherit}
 .speech-controls{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0 0}
@@ -42,17 +65,24 @@ audio{width:100%;margin:4px 0 10px}
 .record-time{font:.88rem ui-monospace,monospace;font-variant-numeric:tabular-nums;color:var(--muted)}
 .recorder audio{margin-top:10px;margin-bottom:0}
 :focus-visible{outline:2px solid var(--lime);outline-offset:3px}
-@media(max-width:650px){main{margin:30px auto}.grid{grid-template-columns:1fr}}
+@media(max-width:650px){main{margin:30px auto}.grid,#live-panel{grid-template-columns:1fr}#live-panel{padding:16px;gap:12px}#live-scope{height:68px;margin:10px 0}}
 </style>
 </head>
 <body>
 <main>
 <header>
 <h1>보이스 스튜디오</h1>
-<p>기준 음성을 골라 새 문장을 읽게 하거나 기존 발화의 음색을 바꿔 보세요.</p>
+<p id="intro">기준 음성으로 문장을 읽거나, 녹음한 발화와 실시간 마이크 소리의 음색을 바꿔 보세요.</p>
 <p id="provider" role="status"></p>
 </header>
 <form id="studio">
+<fieldset id="modes">
+<legend>생성 방식</legend>
+<label class="mode"><input type="radio" name="mode" value="tts" checked> 텍스트 읽기</label>
+<label class="mode"><input type="radio" name="mode" value="sts"> 음성 변환</label>
+<label class="mode"><input type="radio" name="mode" value="live"> 실시간 변환</label>
+</fieldset>
+<div id="generation">
 <div class="grid">
 <section class="card" aria-labelledby="reference-title">
 <h2 id="reference-title"><label for="reference">기준 음성</label></h2>
@@ -69,11 +99,6 @@ audio{width:100%;margin:4px 0 10px}
 </div>
 </section>
 <section class="card">
-<fieldset>
-<legend>생성 방식</legend>
-<label class="mode"><input type="radio" name="mode" value="tts" checked> 텍스트 읽기</label>
-<label class="mode"><input type="radio" name="mode" value="sts"> 음성 변환</label>
-</fieldset>
 <div id="text-panel">
 <label for="text">읽을 텍스트</label>
 <textarea id="text" name="text" rows="4" maxlength="2000" required placeholder="읽을 문장을 입력하세요"></textarea>
@@ -116,13 +141,38 @@ audio{width:100%;margin:4px 0 10px}
 <label class="consent"><input type="checkbox" name="consent" value="true" required>모든 화자에게 이 녹음과 음색을 사용하는 데 동의를 받았습니다.</label>
 <button type="submit">음성 생성</button>
 <p id="status" role="status"></p>
+</div>
 </form>
+<section id="live-panel" class="card" aria-labelledby="live-title" hidden>
+<div>
+<div class="monitor-head"><h2 id="live-title">마이크 입력</h2><span id="live-level">대기 중</span></div>
+<canvas id="live-scope" width="780" height="216" aria-hidden="true"></canvas>
+<p id="live-help">울림을 막으려면 이어폰을 먼저 연결하세요. 마이크 소리는 이 기기에서만 처리되며 녹음되지 않습니다.</p>
+<button id="live-toggle" type="button" aria-describedby="live-help">실시간 변환 시작</button>
+<p id="live-status" role="status"></p>
+</div>
+<div>
+<h2>목소리 조절</h2>
+<div id="live-presets" role="group" aria-label="목소리 설정">
+<button type="button" data-pitch="-3" data-tone="-2" aria-pressed="true">낮고 깊게</button>
+<button type="button" data-pitch="3" data-tone="3" aria-pressed="false">높고 맑게</button>
+<button type="button" data-pitch="0" data-tone="0" aria-pressed="false">원래 음색</button>
+</div>
+<label class="live-slider" for="live-pitch">높낮이 <output id="pitch-out" for="live-pitch">−3 반음</output></label>
+<input type="range" id="live-pitch" min="-6" max="6" step="1" value="-3">
+<label class="live-slider" for="live-tone">밝기 <output id="tone-out" for="live-tone">−2 dB</output></label>
+<input type="range" id="live-tone" min="-8" max="8" step="1" value="-2">
+<label class="live-slider" for="live-volume">듣는 음량 <output id="volume-out" for="live-volume">35%</output></label>
+<input type="range" id="live-volume" min="0" max="100" value="35">
+</div>
+</section>
 <section class="card" id="output" hidden>
 <h2>생성한 음성</h2>
 <audio controls aria-label="생성한 음성 재생"></audio>
 <a download="generated-voice.mp3">MP3 다운로드</a>
 </section>
 </main>
+<script type="module" src="./live.js"></script>
 <script>
 const form = document.querySelector('#studio');
 const browserEngine = document.documentElement.dataset.engine === 'browser';
@@ -147,10 +197,19 @@ let capture;
 let generating = false;
 let preparingBrowser = false;
 let audioUrl;
+const intro = document.querySelector('#intro');
+const generationIntro = intro.textContent;
 
 function updateControls() {
   const isText = form.elements.mode.value === 'tts';
-  controls.forEach(control => { control.disabled = preparingBrowser || generating || Boolean(capture); });
+  const live = form.elements.mode.value === 'live';
+  const locked = preparingBrowser || generating || Boolean(capture);
+  controls.forEach(control => { control.disabled = locked || (live && !control.closest('#modes')); });
+  document.querySelector('#generation').hidden = live;
+  document.querySelector('#live-panel').hidden = !live;
+  document.querySelector('#provider').hidden = live;
+  intro.textContent = live ? '기준 음성 없이 마이크에 말하면서 내 목소리의 높낮이와 밝기를 바꿔 보세요.' : generationIntro;
+  output.hidden = live || !audioUrl;
   document.querySelector('#text-panel').hidden = !isText;
   document.querySelector('#audio-panel').hidden = isText;
   textInput.disabled ||= !isText;
@@ -162,7 +221,7 @@ function updateControls() {
     recorder.input.disabled ||= hidden;
     recorder.input.required = !hidden && !recorder.file;
     recorder.clear.hidden = !recorder.file;
-    recorder.record.disabled = preparingBrowser || generating || hidden || Boolean(capture && (capture.recorder !== recorder || capture.stopping));
+    recorder.record.disabled = live || preparingBrowser || generating || hidden || Boolean(capture && (capture.recorder !== recorder || capture.stopping));
     const active = capture?.recorder === recorder;
     const label = active ? (capture.stopping ? '녹음 저장 중' : capture.node ? '녹음 종료' : '마이크 요청 취소')
       : recorder.file ? '다시 녹음' : '녹음 시작';
@@ -377,7 +436,7 @@ if (browserEngine) {
 
 form.addEventListener('submit', async event => {
   event.preventDefault();
-  if (capture || generating || preparingBrowser) return;
+  if (capture || generating || preparingBrowser || form.elements.mode.value === 'live') return;
   const payload = new FormData(form);
   for (const recorder of recorders) {
     if (!recorder.input.disabled && recorder.file) payload.set(recorder.input.name, recorder.file);
@@ -393,6 +452,7 @@ form.addEventListener('submit', async event => {
   player.removeAttribute('src');
   player.load();
   if (audioUrl) URL.revokeObjectURL(audioUrl);
+  audioUrl = null;
   generating = true;
   updateControls();
   form.setAttribute('aria-busy', 'true');

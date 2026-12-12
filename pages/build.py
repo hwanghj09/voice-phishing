@@ -111,7 +111,8 @@ def build(output, node_modules, model_source):
     inference = inference.replace("./quality.js", f"./quality-{version}.js", 1).replace("./models/", f"./{model_dir}/", 1)
     (output / f"inference-{version}.js").write_text(inference, encoding="utf-8")
     (output / f"quality-{version}.js").write_text(quality, encoding="utf-8")
-    shutil.copyfile(ROOT / "recorder-worklet.js", output / "recorder-worklet.js")
+    for script in ("recorder-worklet.js", "live.js", "live-worklet.js"):
+        shutil.copyfile(ROOT / script, output / script)
     shutil.copyfile(ROOT / "pages/isolate.js", output / "isolate.js")
 
     browser_files = {
