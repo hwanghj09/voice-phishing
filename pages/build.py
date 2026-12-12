@@ -14,6 +14,7 @@ import onnx
 from onnxruntime.quantization.matmul_nbits_quantizer import MatMulNBitsQuantizer
 
 from fold_decoder import optimize_decoder
+from speaker import restore_speaker, SOURCE as SPEAKER_SOURCE
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_REVISION = "19b94afe41de738624b2f3afc75b4cd56221fbeb"
@@ -75,7 +76,12 @@ def build_model(name, spec, destination, model_source):
         else:
             onnx.save_model(graph, combined, save_as_external_data=False)
         del graph
-        if name == "conditional_decoder":
+        if name == "speech_encoder":
+            # Restore the unquantized V3 speaker projection after Q4 packaging.
+            encoder = onnx.load(combined)
+            restore_speaker(encoder)
+            onnx.save_model(encoder, combined)
+        elif name == "conditional_decoder":
             optimize_decoder(combined)
         with combined.open("rb") as model:
             while data := model.read(PART_BYTES):
@@ -88,7 +94,7 @@ def build_model(name, spec, destination, model_source):
 
 
 def build(output, node_modules, model_source):
-    model_dir = f"models-{MODEL_REVISION[:12]}-q4-loop"
+    model_dir = f"models-{MODEL_REVISION[:12]}-q4-speaker"
     models = output / model_dir
     vendor = output / "vendor"
     models.mkdir(parents=True, exist_ok=True)
@@ -136,7 +142,8 @@ def build(output, node_modules, model_source):
         "Tokenizers: https://www.npmjs.com/package/@huggingface/tokenizers/v/0.2.0\n"
         "LAME.js: https://www.npmjs.com/package/@breezystack/lamejs/v/1.2.7\n"
         "SoundTouchJS: https://www.npmjs.com/package/soundtouchjs/v/0.3.0\n"
-        "Chatterbox model (MIT): " + MODEL_URL.split("/resolve/")[0] + "\n",
+        "Chatterbox model (MIT): " + MODEL_URL.split("/resolve/")[0] + "\n"
+        "V3 speaker weights (MIT): " + SPEAKER_SOURCE + "\n",
         encoding="utf-8",
     )
     with get_model_file("tokenizer.json", model_source) as response:

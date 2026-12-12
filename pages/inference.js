@@ -167,11 +167,15 @@ function disposeVoice(voice) {
   Object.values(voice).forEach(tensor => tensor.dispose());
 }
 
-async function encodeVoice(encoder, samples) {
-  const input = speechTensor(samples);
+async function encodeVoice(encoder, samples, reference = false) {
+  // The decoder uses a six-second prompt. The two speaker encoders can
+  // analyze the full reference without making every decode more expensive.
+  const input = speechTensor(reference ? samples.subarray(0, 6 * sampleRate) : samples);
+  const speaker = speechTensor(samples);
   try {
-    return await encoder.run({ audio_values: input });
+    return await encoder.run({ audio_values: input, speaker_values: speaker });
   } finally {
+    speaker.dispose();
     input.dispose();
   }
 }
@@ -185,7 +189,7 @@ async function generate({ mode, reference, source, text, exaggeration }, referen
   const decoder = await session('conditional_decoder', '음성 생성');
   if (!reuseReference) {
     postStatus('기준 음성을 분석하는 중입니다…');
-    const speaker = await encodeVoice(encoder, cleanReference);
+    const speaker = await encodeVoice(encoder, cleanReference, true);
     if (referenceVoice) disposeVoice(referenceVoice.speaker);
     referenceVoice = { key: referenceKey, speaker };
   }
