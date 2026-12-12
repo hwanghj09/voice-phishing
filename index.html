@@ -38,13 +38,17 @@ legend{margin-bottom:10px;font-weight:650}
 #live-panel p{font-size:.9rem}
 #live-toggle{width:100%;margin-top:15px}
 #live-toggle[data-running=true]{background:#ffb6af;color:#3f1411}
-#live-status{min-height:1.55em}
-#live-presets{display:flex;gap:6px;margin-bottom:20px}
-#live-presets button{background:#303634;color:inherit;border:1px solid var(--line);padding:9px 3px;flex:1;font-size:.86rem}
-#live-presets [aria-pressed=true]{border-color:var(--lime);color:var(--lime)}
+#live-status{min-height:1.55em;color:var(--lime)}
+.live-options{display:flex;gap:6px;margin:12px 0 18px}
+.live-options button{background:#222728;color:inherit;border:1px solid var(--line);padding:10px 2px;flex:1;font-size:.94rem}
+.live-options [aria-pressed=true]{border-color:var(--lime);color:var(--lime);background:#262f20}
+.live-options small{display:block;font-size:.78rem;font-weight:500;color:var(--muted);margin-top:4px}
+#live-kind{padding:5px 9px;background:none;border:1px solid var(--line);color:var(--muted);font-size:.82rem}
+#live-kind:hover{color:var(--lime);border-color:var(--lime)}
+.monitor-head:has(#live-kind){align-items:center}
 .live-slider{font-size:.94rem}
 #live-panel input[type=range]{display:block;width:100%;margin:5px 0 14px;height:28px;accent-color:var(--lime);cursor:pointer}
-#live-panel input[type=range]:last-child{margin-bottom:0}
+#live-panel #live-tone{margin-bottom:0}
 input[type=radio],input[type=checkbox]{accent-color:var(--lime)}
 textarea{display:block;width:100%;margin-top:8px;resize:vertical;padding:12px;border:1px solid var(--line);border-radius:10px;background:#131618;color:inherit}
 .speech-controls{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:14px 0 0}
@@ -147,23 +151,33 @@ audio{width:100%;margin:4px 0 10px}
 <div>
 <div class="monitor-head"><h2 id="live-title">마이크 입력</h2><span id="live-level">대기 중</span></div>
 <canvas id="live-scope" width="780" height="216" aria-hidden="true"></canvas>
+<label class="live-slider" for="live-volume">듣는 음량 <output id="volume-out" for="live-volume">35%</output></label>
+<input type="range" id="live-volume" min="0" max="100" value="35">
 <p id="live-help">울림을 막으려면 이어폰을 먼저 연결하세요. 마이크 소리는 이 기기에서만 처리되며 녹음되지 않습니다.</p>
 <button id="live-toggle" type="button" aria-describedby="live-help">실시간 변환 시작</button>
 <p id="live-status" role="status"></p>
 </div>
 <div>
-<h2>목소리 조절</h2>
-<div id="live-presets" role="group" aria-label="목소리 설정">
+<div class="monitor-head"><h2 id="voice-title">AI 가상 음색</h2>
+<button type="button" id="live-kind">수동 조절로 전환</button></div>
+<div id="live-ai">
+<div id="live-voices" class="live-options" role="group" aria-label="AI 가상 음색 선택">
+<button type="button" data-voice="1" data-key="-1" aria-pressed="true">온유<small>포근하게</small></button>
+<button type="button" data-voice="2" data-key="3" aria-pressed="false">루미<small>맑고 가볍게</small></button>
+<button type="button" data-voice="3" data-key="-4" aria-pressed="false">단우<small>깊고 낮게</small></button>
+</div>
+<label class="live-slider" for="live-strength">AI 음색 강도 <output id="strength-out" for="live-strength">90%</output></label>
+<input type="range" id="live-strength" min="0" max="100" value="90">
+</div>
+<div id="live-presets" class="live-options" role="group" aria-label="목소리 설정" hidden>
 <button type="button" data-pitch="-3" data-tone="-2" aria-pressed="true">낮고 깊게</button>
 <button type="button" data-pitch="3" data-tone="3" aria-pressed="false">높고 맑게</button>
 <button type="button" data-pitch="0" data-tone="0" aria-pressed="false">원래 음색</button>
 </div>
-<label class="live-slider" for="live-pitch">높낮이 <output id="pitch-out" for="live-pitch">−3 반음</output></label>
-<input type="range" id="live-pitch" min="-6" max="6" step="1" value="-3">
-<label class="live-slider" for="live-tone">밝기 <output id="tone-out" for="live-tone">−2 dB</output></label>
-<input type="range" id="live-tone" min="-8" max="8" step="1" value="-2">
-<label class="live-slider" for="live-volume">듣는 음량 <output id="volume-out" for="live-volume">35%</output></label>
-<input type="range" id="live-volume" min="0" max="100" value="35">
+<label class="live-slider" for="live-pitch">높낮이 <output id="pitch-out" for="live-pitch">−1 반음</output></label>
+<input type="range" id="live-pitch" min="-6" max="6" step="1" value="-1">
+<label class="live-slider" for="live-tone">밝기 <output id="tone-out" for="live-tone">0 dB</output></label>
+<input type="range" id="live-tone" min="-8" max="8" step="1" value="0">
 </div>
 </section>
 <section class="card" id="output" hidden>
@@ -172,7 +186,7 @@ audio{width:100%;margin:4px 0 10px}
 <a download="generated-voice.mp3">MP3 다운로드</a>
 </section>
 </main>
-<script type="module" src="./live.js"></script>
+<script type="module" src="./live.js?v=2"></script>
 <script>
 const form = document.querySelector('#studio');
 const browserEngine = document.documentElement.dataset.engine === 'browser';
@@ -208,7 +222,7 @@ function updateControls() {
   document.querySelector('#generation').hidden = live;
   document.querySelector('#live-panel').hidden = !live;
   document.querySelector('#provider').hidden = live;
-  intro.textContent = live ? '기준 음성 없이 마이크에 말하면서 내 목소리의 높낮이와 밝기를 바꿔 보세요.' : generationIntro;
+  intro.textContent = live ? '마이크에 말하면서 세 가지 AI 가상 음색을 바꿔 들어 보세요. 기준 녹음은 필요 없습니다.' : generationIntro;
   output.hidden = live || !audioUrl;
   document.querySelector('#text-panel').hidden = !isText;
   document.querySelector('#audio-panel').hidden = isText;
