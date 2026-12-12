@@ -29,6 +29,9 @@ textarea{display:block;width:100%;margin-top:8px;resize:vertical;padding:12px;bo
 .speech-controls select{width:100%;padding:8px;color:inherit;background:#131618;border:1px solid var(--line);border-radius:8px}
 #speech-help,#source-help{font-size:.9rem}
 .consent{display:flex;align-items:baseline;gap:9px;color:var(--muted);font-size:.9rem;line-height:1.55;margin:20px 0}
+#enhance-settings{margin-top:20px}
+#enhance-settings label{font-weight:650;cursor:pointer}
+#enhance-help{margin:4px 0 0 29px;font-size:.9rem}
 button{background:var(--lime);color:#192007;font-weight:750;padding:12px 20px;border:0;border-radius:10px;cursor:pointer}
 button:disabled{opacity:.5;cursor:wait}
 a{color:var(--lime)}
@@ -103,7 +106,7 @@ audio{width:100%;margin:4px 0 10px}
 </div>
 <div id="audio-panel" hidden>
 <label for="source">변환할 발화</label>
-<p id="source-help">원하는 말투와 쉼으로 읽어 주세요. 이 발화의 말하는 흐름을 살리면서 음색을 바꿉니다. WAV 또는 MP3, 0.5~30초, 최대 10 MB.</p>
+<p id="source-help">이 녹음의 발음과 말투, 쉼을 따르므로 원하는 방식으로 읽어 주세요. WAV 또는 MP3, 0.5~30초, 최대 10 MB.</p>
 <input id="source" name="source" type="file" accept=".wav,.mp3" aria-describedby="source-help" disabled>
 <div class="recorder" data-recorder="source" data-minimum="0.5">
 <div class="record-controls">
@@ -125,6 +128,10 @@ audio{width:100%;margin:4px 0 10px}
 </div>
 </section>
 </div>
+<div id="enhance-settings" hidden>
+<label><input type="checkbox" id="auto-enhance" aria-describedby="enhance-help" checked> 음색 자동 강화</label>
+<p id="enhance-help">첫 결과는 바로 들을 수 있습니다. 더 비슷한 음색을 찾기 위해 최대 두 번 더 합성합니다.</p>
+</div>
 <label class="consent"><input type="checkbox" name="consent" value="true" required>모든 화자에게 이 녹음과 음색을 사용하는 데 동의를 받았습니다.</label>
 <button type="submit">음성 생성</button>
 <p id="status" role="status"></p>
@@ -145,6 +152,7 @@ const form = document.querySelector('#studio');
 const browserEngine = document.documentElement.dataset.engine === 'browser';
 const status = document.querySelector('#status');
 const output = document.querySelector('#output');
+const autoEnhance = document.querySelector('#auto-enhance');
 const enhanceButton = document.querySelector('#enhance');
 const compareButton = document.querySelector('#compare');
 const enhancement = document.querySelector('#enhance-status');
@@ -389,6 +397,7 @@ async function enableBrowserThreads() {
 }
 
 if (browserEngine) {
+  document.querySelector('#enhance-settings').hidden = false;
   document.querySelector('#provider').textContent = '브라우저에서 음성을 처리합니다. 첫 생성 시 Chatterbox 다국어 V3 모델을 내려받습니다.';
   document.querySelector('#speech-help').textContent = '시각과 숫자는 한글 읽기로 바꿉니다. 원하는 발음이 있으면 한글로 적어 주세요.';
   enableBrowserThreads();
@@ -407,7 +416,9 @@ if (browserEngine) {
 
 function selectResult(useEnhanced) {
   const url = useEnhanced ? enhancedUrl : audioUrl;
-  output.querySelector('audio').src = url;
+  const player = output.querySelector('audio');
+  player.onended = null;
+  player.src = url;
   const link = output.querySelector('a');
   link.href = url;
   link.download = useEnhanced ? 'enhanced-voice.mp3' : 'generated-voice.mp3';
@@ -421,24 +432,34 @@ compareButton.addEventListener('click', () => {
   player.play().catch(() => {});
 });
 
+async function enhanceResult() {
+  enhanceButton.hidden = true;
+  enhancement.textContent = '첫 결과를 들을 수 있습니다. 같은 발화로 음색 후보를 준비하고 있습니다…';
+  try {
+    const audio = await browser.enhanceInBrowser(message => { enhancement.textContent = message; });
+    if (audio) {
+      enhancedUrl = URL.createObjectURL(audio);
+      const player = output.querySelector('audio');
+      // Keep the current playback and download in sync until listening ends.
+      if (player.paused && (!player.currentTime || player.ended)) selectResult(true);
+      else player.onended = () => selectResult(true);
+      compareButton.hidden = false;
+      enhancement.textContent = '발화와 음높이를 비교해 기준 음색에 더 가까운 후보를 골랐습니다. 두 버전을 비교해 보세요.';
+    } else {
+      enhancement.textContent = '발화와 음높이를 유지하면서 음색이 더 가까운 후보를 찾지 못해 첫 결과를 유지했습니다.';
+    }
+  } catch (error) {
+    enhanceButton.hidden = false;
+    enhancement.textContent = '첫 결과를 유지했습니다. ' + (error.message || '음색 비교에 실패했습니다.');
+  }
+}
+
 enhanceButton.addEventListener('click', async () => {
   if (!browser || !audioUrl || generating || capture || !form.elements.consent.checked) return;
   generating = true;
   updateControls();
-  enhancement.textContent = '같은 발화로 음색 후보를 준비하고 있습니다…';
   try {
-    const audio = await browser.enhanceInBrowser(message => { enhancement.textContent = message; });
-    enhanceButton.hidden = true;
-    if (audio) {
-      enhancedUrl = URL.createObjectURL(audio);
-      selectResult(true);
-      compareButton.hidden = false;
-      enhancement.textContent = '기준 녹음과 화자 유사도가 더 높은 결과를 골랐습니다. 두 버전을 비교해 보세요.';
-    } else {
-      enhancement.textContent = '유사도가 더 높은 후보를 찾지 못해 첫 음성을 유지했습니다.';
-    }
-  } catch (error) {
-    enhancement.textContent = error.message || '음색 비교에 실패했습니다.';
+    await enhanceResult();
   } finally {
     generating = false;
     updateControls();
@@ -459,11 +480,13 @@ form.addEventListener('submit', async event => {
   }
   output.hidden = true;
   const player = output.querySelector('audio');
+  player.onended = null;
   player.pause();
   player.removeAttribute('src');
   player.load();
   if (audioUrl) URL.revokeObjectURL(audioUrl);
   if (enhancedUrl) URL.revokeObjectURL(enhancedUrl);
+  audioUrl = null;
   enhancedUrl = null;
   compareButton.hidden = true;
   generating = true;
@@ -487,9 +510,10 @@ form.addEventListener('submit', async event => {
     audioUrl = URL.createObjectURL(audio);
     selectResult(false);
     enhanceButton.hidden = enhancement.hidden = !browserEngine;
-    enhancement.textContent = '음색 강화를 누르면 같은 발화를 최대 두 번 더 합성해 기준 녹음과 비교합니다. 긴 녹음에서는 최대 10초를 활용하며, 추가 시간이 걸립니다.';
+    enhancement.textContent = '음색 강화를 누르면 같은 발화를 최대 두 번 더 합성해 기준 녹음과 비교합니다.';
     output.hidden = false;
     status.textContent = '음성이 생성되었습니다.';
+    if (browserEngine && autoEnhance.checked) await enhanceResult();
   } catch (error) {
     status.textContent = error.message || '음성 생성에 실패했습니다.';
   } finally {

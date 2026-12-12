@@ -36,21 +36,45 @@ function readHour(digits) {
   return hour >= 1 && hour <= 12 ? readCount(hour) : readInteger(String(hour));
 }
 
+function readMonth(digits) {
+  const month = Number(digits);
+  if (month === 6) return '유';
+  if (month === 10) return '시';
+  return readInteger(String(month));
+}
+
+// Bound the counter and its ending so 개 in 개월 and 시 in 시즌 stay untouched.
+const unitEnding = /^(?:입니다|이에요|예요|이죠|이서|(?:으로|에게|에서|쯤에?|부터|까지|에)[는도만]?|[은는이가을를의엔도씩만로와과])?(?=$|[\s\d\p{P}])/u;
+
+function readUnit(match, digits, unit, index, input) {
+  const tail = input.slice(index + match.length);
+  const monthPart = unit === '월' && /^[초중말]/.test(tail);
+  if (!unitEnding.test(monthPart ? tail.slice(1) : tail)) return match;
+  const count = Number(digits);
+  let spoken;
+  if (unit === '월') {
+    if (count < 1 || count > 12) return match;
+    spoken = readMonth(digits);
+  } else if (unit === '시' || unit === '시반') {
+    spoken = readHour(digits);
+  } else {
+    spoken = count ? readCount(count) : digitNames[0];
+  }
+  return `${spoken} ${unit === '시반' ? '시 반' : unit}${monthPart || /^\d/.test(tail) ? ' ' : ''}`;
+}
+
 export function normalizeKorean(text) {
   return text.normalize('NFC')
     .replace(/[０-９]/g, digit => String(digit.charCodeAt(0) - 0xFF10))
     .replace(/(?<![\dA-Za-z])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?![\d:])/g,
-      (_, hour, minute, second) => `${readHour(hour)} 시 ${readInteger(String(Number(minute)))} 분${second ? ` ${readInteger(String(Number(second)))} 초` : ''}`)
-    .replace(/(?<![\dA-Za-z])([1-9]\d{3})[./-](0?[1-9]|1[0-2])[./-](0?[1-9]|[12]\d|3[01])(?![\d./-])/g,
-      (_, year, month, day) => `${readInteger(year)} 년 ${({ 6: '유', 10: '시' })[Number(month)] || readInteger(String(Number(month)))} 월 ${readInteger(String(Number(day)))} 일`)
-    .replace(/(?<![\dA-Za-z.])(0?6|10)[ \t]*월(?=$|[\s\d.,!?…]|(?:부터|까지|[은는이가을를에의엔])(?![가-힣]))/g,
-      (match, month, index, input) => `${Number(month) === 6 ? '유' : '시'} 월${/\d/.test(input[index + match.length] ?? '') ? ' ' : ''}`)
-    .replace(/(?<![\dA-Za-z.+-])(\d{1,2})[ \t]*(시간|시|개|명|장|권|대|잔|마리|살)(?=$|[\s\d.,!?…]|(?:에게|에서|부터|까지|[은는이가을를에도씩])(?=$|[\s.,!?…]))/g,
-      (_, value, unit) => {
-        const count = Number(value);
-        const spoken = unit === '시' ? readHour(value) : count ? readCount(count) : digitNames[0];
-        return `${spoken} ${unit}`;
+      (_, hour, minute, second) => {
+        const clock = `${readHour(hour)} 시`;
+        if (minute === '00' && !second) return clock;
+        return `${clock} ${readInteger(String(Number(minute)))} 분${second ? ` ${readInteger(String(Number(second)))} 초` : ''}`;
       })
+    .replace(/(?<![\dA-Za-z])([1-9]\d{3})[./-][ \t]*(0?[1-9]|1[0-2])[./-][ \t]*(0?[1-9]|[12]\d|3[01])(?![\d/-]|\.\d)/g,
+      (_, year, month, day) => `${readInteger(year)} 년 ${readMonth(month)} 월 ${readInteger(String(Number(day)))} 일`)
+    .replace(/(?<![\dA-Za-z.+-])(\d{1,2})[ \t]*(시간|시반|시|월|개|명|장|권|대|잔|마리|살|병|그릇|송이|켤레|봉지|가지)/g, readUnit)
     .replace(/(?<![\dA-Za-z.])([+-]?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?(?![\dA-Za-z])/g,
       (_, sign, whole, fraction) => `${sign === '-' ? '마이너스 ' : sign === '+' ? '플러스 ' : ''}${readInteger(whole.replaceAll(',', ''))}${fraction ? ` 점 ${readDigits(fraction)}` : ''}`)
     .replace(/\s*%/g, ' 퍼센트');
@@ -467,6 +491,60 @@ export function preservesPitch(target, before, after) {
   // Allow one semitone of variation between takes of the same utterance.
   return ['center', 'range'].every(key =>
     Math.abs(target[key] - after[key]) <= Math.abs(target[key] - before[key]) + 1);
+}
+
+// S3TokenizerV2 packs eight quantized features (0, 1, 2) into each ID.
+// Nearby IDs need not sound alike. Compare the eight features separately.
+function tokenCost(a, b) {
+  let cost = 0;
+  for (let i = 0; i < 8; i++) {
+    cost += Math.abs(a % 3 - b % 3);
+    a = Math.floor(a / 3);
+    b = Math.floor(b / 3);
+  }
+  return cost;
+}
+
+// Align two renderings of the same 25 Hz token sequence. A small shift at
+// a consonant is normal, but matching a different syllable further away isn't.
+export function speechDistance(expected, observed) {
+  const n = expected.length;
+  const m = observed.length;
+  if (!n || !m || Math.abs(n - m) > 2) return Infinity;
+  const valid = id => Number.isInteger(Number(id)) && id >= 0 && id < 6561;
+  if (!expected.every(valid) || !observed.every(valid)) return Infinity;
+  const gap = 5;
+  let previous = new Float64Array(m + 1).fill(Infinity);
+  let current = new Float64Array(m + 1);
+  for (let j = 0; j <= Math.min(m, 2); j++) previous[j] = j * gap;
+  for (let i = 1; i <= n; i++) {
+    current.fill(Infinity);
+    if (i <= 2) current[0] = i * gap;
+    for (let j = Math.max(1, i - 2); j <= Math.min(m, i + 2); j++) {
+      const cost = tokenCost(Number(expected[i - 1]), Number(observed[j - 1]));
+      current[j] = Math.min(previous[j - 1] + cost, previous[j] + gap, current[j - 1] + gap);
+    }
+    [previous, current] = [current, previous];
+  }
+  return previous[m] / Math.max(n, m);
+}
+
+export function preservesSpeech(expected, before, after) {
+  const baseline = speechDistance(expected, before);
+  const candidate = speechDistance(expected, after);
+  // Allow small re-encoding differences (0.4 of 16 units per frame).
+  if (!Number.isFinite(baseline) || !Number.isFinite(candidate) || candidate > baseline + 0.4) return false;
+  // A short missing word can disappear in a long average. Also check
+  // overlapping one-second windows with more tolerance for local variation.
+  const window = 25;
+  if (expected.length <= window) return true;
+  for (let end = window; ; end = Math.min(end + 12, expected.length)) {
+    const start = end - window;
+    const target = expected.slice(start, end);
+    const original = speechDistance(target, before.slice(start, end));
+    if (speechDistance(target, after.slice(start, end)) > original + 1) return false;
+    if (end === expected.length) return true;
+  }
 }
 
 // Move the whole utterance by one interval, preserving its pitch contour.

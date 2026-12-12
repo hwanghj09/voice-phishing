@@ -6,8 +6,8 @@ import { Rnnoise } from './vendor/rnnoise.js';
 import {
   applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, completeTokenFrames, decoderPrompts,
   edgeSilence, fadeEdges, matchTone,
-  pauseLength, peakScale, pitchProfile, pitchShift, poolSpeakers, preservesPitch, quietCuts,
-  referenceClips, representativePrompt, speakerSimilarity, speechGroups, voiceProfile,
+  pauseLength, peakScale, pitchProfile, pitchShift, poolSpeakers, preservesPitch, preservesSpeech,
+  quietCuts, referenceClips, representativePrompt, speakerSimilarity, speechGroups, voiceProfile,
 } from './quality.js';
 
 const sampleRate = 24000;
@@ -342,8 +342,7 @@ async function scoreVoice(encoder, reference, audio) {
   }
 }
 
-// Only re-run the decoder on request. The language model, words, pauses and
-// source timing stay fixed. Keep the original where a new take scores worse.
+// Reuse the language model output, pauses and source timing for enhancement.
 async function enhancementPrompts(encoder) {
   const { samples, speaker, prompt, alternatives } = referenceVoice;
   const target = speaker.speaker_embeddings.data;
@@ -357,7 +356,7 @@ async function enhancementPrompts(encoder) {
       ? await representativePrompt(choices, clip => scoreVoice(encoder, target, clip)) : prompt;
   }
   const prompts = [referenceVoice.alternatePrompt];
-  // Reserve the longer, more expensive decoder context for explicit enhancement.
+  // Keep the longer decoder context out of the first, immediately playable take.
   if (samples.length >= 6.5 * sampleRate) prompts.push(samples);
   return prompts;
 }
@@ -371,7 +370,8 @@ async function renderAlternate(generation, encoder, decoder, alternatePrompt, pr
   let improved = null;
   try {
     if (alternate !== speaker) alternate.speaker_embeddings.data.set(target);
-    for (const [index, { tokens, offset, length }] of segments.entries()) {
+    for (const [index, segment] of segments.entries()) {
+      const { tokens, offset, length } = segment;
       if (length < sampleRate * 0.5) continue;
       postStatus(`음색 후보 ${progress} 합성 중 · 구간 ${index + 1}/${segments.length}`);
       const other = await decode(decoder, alternate, tokens, generation.mode === 'tts' ? tone : null,
@@ -380,6 +380,11 @@ async function renderAlternate(generation, encoder, decoder, alternatePrompt, pr
       fadeEdges(other, sampleRate, index > 0, index + 1 < segments.length);
       const original = pcm.subarray(offset, offset + length);
       if (!preservesPitch(targetPitch, pitchProfile(original, sampleRate), pitchProfile(other, sampleRate))) continue;
+      postStatus(`발화 내용과 음색 비교 중 · 후보 ${progress} · 구간 ${index + 1}/${segments.length}`);
+      // The decoder can obscure syllables even with identical input tokens.
+      // Compare before playback-speed changes and encode the first take once.
+      segment.originalTokens ??= await sourceTokens(encoder, original);
+      if (!preservesSpeech(tokens, segment.originalTokens, await sourceTokens(encoder, other))) continue;
       // For a single phrase, score only the finished takes. Raw decoder
       // scores can reverse after correction.
       if (segments.length === 1) return other;

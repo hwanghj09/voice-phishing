@@ -4,8 +4,8 @@ import {
   applySpeechEnvelope, bestTimbre, cleanSpeech, compactReference, comparisonRanges, completeTokenFrames,
   decoderPrompts, edgeSilence,
   matchTone, normalizeKorean, pauseLength, peakScale,
-  pitchProfile, pitchShift, poolSpeakers, preservesPitch,
-  quietCuts, referenceClips, representativePrompt, speakerSimilarity, speechGroups, voiceProfile, voiceReference,
+  pitchProfile, pitchShift, poolSpeakers, preservesPitch, preservesSpeech,
+  quietCuts, referenceClips, representativePrompt, speakerSimilarity, speechDistance, speechGroups, voiceProfile, voiceReference,
 } from './quality.js';
 
 test('noise suppression flushes the delayed tail, retains pauses and isolates recordings', () => {
@@ -88,6 +88,52 @@ test('reads Korean clocks, decimals, dates, and counters in context', () => {
   assert.equal(normalizeKorean('2026-10-12 09:08'), '이천이십육 년 시 월 십이 일 아홉 시 팔 분');
   assert.equal(normalizeKorean('6월에 만나요. 10월12일에도 만나요.'), '유 월에 만나요. 시 월 십이일에도 만나요.');
   assert.equal(normalizeKorean('금액은 1,500원입니다. 20명에게 안내합니다.'), '금액은 천오백원입니다. 스무 명에게 안내합니다.');
+});
+
+test('measures S3 features instead of numeric token IDs and tolerates small timing shifts', () => {
+  assert.equal(speechDistance([0n], [2187n]), 1); // Only the highest ternary feature changed.
+  assert.equal(speechDistance([2n], [3n]), 3);
+  const expected = BigInt64Array.from({ length: 25 }, (_, i) => i % 2 ? 0n : 6560n);
+  const delayed = BigInt64Array.of(0n, ...expected.slice(0, -1));
+  assert.equal(speechDistance(expected, expected), 0);
+  assert.equal(preservesSpeech(expected, expected, delayed), true);
+  const altered = expected.slice();
+  altered.fill(3280n, 7, 15);
+  assert.equal(preservesSpeech(expected, expected, altered), false);
+  assert.equal(preservesSpeech(expected, altered, delayed), true);
+});
+
+test('a short word lost in a long phrase is not hidden by its average distance', () => {
+  const expected = Array(250).fill(0n);
+  const original = BigInt64Array.from(expected);
+  for (const offset of [0, 120, 242]) {
+    const altered = original.slice();
+    altered.fill(3280n, offset, offset + 8);
+    assert.ok(speechDistance(expected, altered) < 0.4);
+    assert.equal(preservesSpeech(expected, original, altered), false);
+    assert.equal(preservesSpeech(expected, altered, original), true);
+  }
+});
+
+test('rejects missing, truncated or invalid speech comparisons', () => {
+  for (const observed of [[], [6561n], [-1n], [NaN], [0n, 1n, 2n, 3n]]) {
+    assert.equal(preservesSpeech([0n], [0n], observed), false);
+    assert.equal(preservesSpeech([0n], observed, [0n]), false);
+  }
+});
+
+test('reads Korean hours and counters with spoken endings and adjacent numbers', () => {
+  assert.equal(normalizeKorean('2시엔 2명입니다. 3시쯤 4명이서 봐요.'), '두 시엔 두 명입니다. 세 시쯤 네 명이서 봐요.');
+  assert.equal(normalizeKorean('2시부터는 3명에게도'), '두 시부터는 세 명에게도');
+  assert.equal(normalizeKorean('2시 반, 2시반에, 2시30분부터 04:00까지.'), '두 시 반, 두 시 반에, 두 시 삼십분부터 네 시까지.');
+  assert.equal(normalizeKorean('1시간에 2병씩, 3그릇과 4가지.'), '한 시간에 두 병씩, 세 그릇과 네 가지.');
+  assert.equal(normalizeKorean('2개월, 3시즌, A2개, 1.5시간'), '이개월, 삼시즌, A2개, 일 점 오시간');
+});
+
+test('reads irregular months before particles and dates at sentence boundaries', () => {
+  assert.equal(normalizeKorean('6월에도 봐요. 10월에는 쉬어요.'), '유 월에도 봐요. 시 월에는 쉬어요.');
+  assert.equal(normalizeKorean('6월말에 10월초부터'), '유 월 말에 시 월 초부터');
+  assert.equal(normalizeKorean('2026. 6. 9. 2026-10-12.'), '이천이십육 년 유 월 구 일. 이천이십육 년 시 월 십이 일.');
 });
 
 test('keeps question intonation and paragraph pauses, and splits a long sentence at word boundaries', () => {
