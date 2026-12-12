@@ -48,6 +48,41 @@ test('noise suppression flushes the delayed tail, retains pauses and isolates re
   assert.equal(destroyed, 3);
 });
 
+test('only a clean reference with measured internal silence keeps the original signal', () => {
+  const size = 480;
+  const denoiser = {
+    frameSize: size,
+    createDenoiseState() {
+      const queue = [new Float32Array(size), new Float32Array(size)];
+      return {
+        processFrame(frame) {
+          queue.push(frame.slice());
+          frame.set(queue.shift());
+          const voice = frame[0] > 0.05 * 32768;
+          for (let i = 0; i < size; i++) frame[i] *= 0.5;
+          return voice ? 1 : 0;
+        },
+        destroy() {},
+      };
+    },
+  };
+  function sample(noise, reference, gap = 100, voice = 0.2) {
+    const raw = new Float32Array(300 * size + 31);
+    raw.fill(voice, 50 * size, 100 * size);
+    raw.fill(noise, 100 * size, (100 + gap) * size);
+    raw.fill(voice, (100 + gap) * size, 250 * size);
+    const { audio } = cleanSpeech(raw, denoiser, reference);
+    assert.equal(audio.length, Math.ceil(raw.length / 2));
+    assert.equal(audio[0], 0);
+    return audio[75 * size / 2];
+  }
+  assert.ok(Math.abs(sample(0.0001, true) - 0.2) < 0.001);
+  assert.ok(Math.abs(sample(0.0001, false) - 0.1) < 0.001);
+  assert.ok(Math.abs(sample(0.01, true) - 0.1) < 0.001);
+  assert.ok(Math.abs(sample(0.0018, true, 100, 0.06) - 0.03) < 0.001);
+  assert.ok(Math.abs(sample(0, true, 0) - 0.1) < 0.001);
+});
+
 test('reads Korean clocks, decimals, dates, and counters in context', () => {
   assert.equal(normalizeKorean('2시 30분에 3명이 3.5%를 확인합니다.'), '두 시 삼십분에 세 명이 삼 점 오 퍼센트를 확인합니다.');
   assert.equal(normalizeKorean('2026-10-12 09:08'), '이천이십육 년 시 월 십이 일 아홉 시 팔 분');

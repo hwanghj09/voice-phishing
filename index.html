@@ -282,8 +282,11 @@ async function beginRecording(recorder) {
     session.context = new AudioContext({ sampleRate: 48000 });
     const resumed = session.context.resume();
     resumed.catch(() => {});
+    // Playback is paused. Leave reference cleanup to the speech analysis
+    // so the browser does not irreversibly suppress quiet voice details.
+    const reference = recorder.input.name === 'reference';
     session.stream = await navigator.mediaDevices.getUserMedia({ audio: {
-      channelCount: 1, autoGainControl: false, noiseSuppression: true, echoCancellation: true,
+      channelCount: 1, autoGainControl: false, noiseSuppression: !reference, echoCancellation: !reference,
     } });
     if (capture !== session) {
       session.stream.getTracks().forEach(track => track.stop());
@@ -422,7 +425,7 @@ enhanceButton.addEventListener('click', async () => {
   if (!browser || !audioUrl || generating || capture || !form.elements.consent.checked) return;
   generating = true;
   updateControls();
-  enhancement.textContent = '같은 발화로 한 번 더 합성하고 있습니다…';
+  enhancement.textContent = '같은 발화로 음색 후보를 준비하고 있습니다…';
   try {
     const audio = await browser.enhanceInBrowser(message => { enhancement.textContent = message; });
     enhanceButton.hidden = true;
@@ -430,9 +433,9 @@ enhanceButton.addEventListener('click', async () => {
       enhancedUrl = URL.createObjectURL(audio);
       selectResult(true);
       compareButton.hidden = false;
-      enhancement.textContent = '기준 음색에 더 가까운 구간을 골랐습니다. 두 버전을 비교한 뒤 원하는 음성을 내려받으세요.';
+      enhancement.textContent = '기준 녹음과 화자 유사도가 더 높은 결과를 골랐습니다. 두 버전을 비교해 보세요.';
     } else {
-      enhancement.textContent = '기준 음색에 더 가까운 구간이 없어 기존 음성을 유지했습니다.';
+      enhancement.textContent = '유사도가 더 높은 후보를 찾지 못해 첫 음성을 유지했습니다.';
     }
   } catch (error) {
     enhancement.textContent = error.message || '음색 비교에 실패했습니다.';
@@ -484,7 +487,7 @@ form.addEventListener('submit', async event => {
     audioUrl = URL.createObjectURL(audio);
     selectResult(false);
     enhanceButton.hidden = enhancement.hidden = !browserEngine;
-    enhancement.textContent = '음색 강화를 누르면 같은 발화를 다시 합성해 화자 유사도와 음높이, 억양의 폭을 비교합니다. 추가 시간이 걸립니다.';
+    enhancement.textContent = '음색 강화를 누르면 같은 발화를 최대 두 번 더 합성해 기준 녹음과 비교합니다. 긴 녹음에서는 최대 10초를 활용하며, 추가 시간이 걸립니다.';
     output.hidden = false;
     status.textContent = '음성이 생성되었습니다.';
   } catch (error) {

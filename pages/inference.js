@@ -167,7 +167,15 @@ async function decode(decoder, reference, tokens, tone, { sourceLength, guidance
     // uses the exact pre-padding source length, including its last consonant.
     const pcm = waveform.data.slice(0, sourceLength ?? Math.max(1, waveform.data.length - 960));
     waveform.dispose();
-    return matchTone(pcm, sampleRate, tone);
+    if (!tone) return pcm;
+    // Text readings have their own pitch contour. Keep it intact and
+    // compare timbre on each phrase before assembling pauses and speed.
+    const encoder = await session('speech_encoder', '화자 분석');
+    const target = reference.speaker_embeddings.data;
+    const best = await bestTimbre(pcm, sampleRate, ['original', 'strong', 'emphasis', 'unfiltered'],
+      level => level === 'unfiltered' ? pcm : matchTone(pcm, sampleRate, tone, level),
+      clip => scoreVoice(encoder, target, clip));
+    return best.pcm;
   } finally {
     scale.dispose();
     speechTokens.dispose();
@@ -336,13 +344,8 @@ async function scoreVoice(encoder, reference, audio) {
 
 // Only re-run the decoder on request. The language model, words, pauses and
 // source timing stay fixed. Keep the original where a new take scores worse.
-async function enhance(generation) {
-  const { pcm, segments, referenceKey } = generation;
-  if (referenceVoice?.key !== referenceKey) throw new Error('음성을 먼저 생성해 주세요.');
-  const { samples, speaker, prompt, alternatives, tone } = referenceVoice;
-  const encoder = await session('speech_encoder', '화자 분석');
-  const decoder = await session('conditional_decoder', '음성 생성');
-  const targetPitch = referencePitch();
+async function enhancementPrompts(encoder) {
+  const { samples, speaker, prompt, alternatives } = referenceVoice;
   const target = speaker.speaker_embeddings.data;
   if (!referenceVoice.alternatePrompt) {
     postStatus('기준 녹음에서 화자 특징이 잘 드러나는 구간을 비교하고 있습니다…');
@@ -353,23 +356,33 @@ async function enhance(generation) {
     referenceVoice.alternatePrompt = choices.length
       ? await representativePrompt(choices, clip => scoreVoice(encoder, target, clip)) : prompt;
   }
-  const alternatePrompt = referenceVoice.alternatePrompt;
+  const prompts = [referenceVoice.alternatePrompt];
+  // Reserve the longer, more expensive decoder context for explicit enhancement.
+  if (samples.length >= 6.5 * sampleRate) prompts.push(samples);
+  return prompts;
+}
+
+async function renderAlternate(generation, encoder, decoder, alternatePrompt, progress) {
+  const { pcm, segments } = generation;
+  const { samples, speaker, prompt, tone } = referenceVoice;
+  const target = speaker.speaker_embeddings.data;
+  const targetPitch = referencePitch();
   const alternate = alternatePrompt === prompt ? speaker : await encodeVoice(encoder, samples, alternatePrompt);
   let improved = null;
   try {
     if (alternate !== speaker) alternate.speaker_embeddings.data.set(target);
     for (const [index, { tokens, offset, length }] of segments.entries()) {
       if (length < sampleRate * 0.5) continue;
-      postStatus(`음색 비교 중 · ${index + 1}/${segments.length}`);
+      postStatus(`음색 후보 ${progress} 합성 중 · 구간 ${index + 1}/${segments.length}`);
       const other = await decode(decoder, alternate, tokens, generation.mode === 'tts' ? tone : null,
         { sourceLength: generation.mode === 'sts' ? length : undefined, guidance: 0.9 });
       if (other.length !== length || !other.every(Number.isFinite)) continue;
       fadeEdges(other, sampleRate, index > 0, index + 1 < segments.length);
       const original = pcm.subarray(offset, offset + length);
       if (!preservesPitch(targetPitch, pitchProfile(original, sampleRate), pitchProfile(other, sampleRate))) continue;
-      // For a single converted utterance, compare the finished takes in
-      // prepareOutput. Raw decoder scores can reverse after correction.
-      if (generation.mode === 'sts' && segments.length === 1) return other;
+      // For a single phrase, score only the finished takes. Raw decoder
+      // scores can reverse after correction.
+      if (segments.length === 1) return other;
       const before = await scoreVoice(encoder, target, original);
       const after = await scoreVoice(encoder, target, other);
       if (Number.isFinite(after) && after > before) {
@@ -381,6 +394,29 @@ async function enhance(generation) {
     if (alternate !== speaker) disposeVoice(alternate);
   }
   return improved;
+}
+
+async function enhance(generation) {
+  if (referenceVoice?.key !== generation.referenceKey) throw new Error('음성을 먼저 생성해 주세요.');
+  const encoder = await session('speech_encoder', '화자 분석');
+  const decoder = await session('conditional_decoder', '음성 생성');
+  const prompts = await enhancementPrompts(encoder);
+  generation.alternates ??= [];
+  for (let i = generation.alternates.length; i < prompts.length; i++) {
+    const pcm = await renderAlternate(generation, encoder, decoder, prompts[i], `${i + 1}/${prompts.length}`);
+    generation.alternates.push(pcm ? { pcm } : null);
+  }
+  const takes = generation.alternates.filter(Boolean);
+  if (!takes.length) return null;
+  postStatus('최종 음성을 기준 녹음과 비교하고 있습니다…');
+  const original = await prepareOutput(generation);
+  const outputs = [original];
+  for (const take of takes) outputs.push(await prepareOutput(generation, take));
+  // Score exactly the same time ranges for every take, including the first.
+  const target = referenceVoice.speaker.speaker_embeddings.data;
+  const best = await bestTimbre(original, sampleRate, outputs, output => output,
+    clip => scoreVoice(encoder, target, clip));
+  return best.pcm === original ? null : best.pcm;
 }
 
 function referencePitch() {
@@ -424,12 +460,11 @@ function convertTone(pcm, sourceGain, strength, shift) {
   return pcm;
 }
 
-async function prepareOutput(generation, enhanced = false) {
+async function prepareOutput(generation, take = generation) {
   const { mode, speed, strength, sourceGain } = generation;
-  const pcm = enhanced ? generation.improved : generation.pcm;
+  const { pcm } = take;
   if (mode === 'tts') return adjustPlayback(pcm, speed);
-  const cache = enhanced ? 'autoEnhanced' : 'auto';
-  if (strength === 'auto' && generation[cache]) return generation[cache].pcm;
+  if (strength === 'auto' && take.auto) return take.auto;
 
   const pitch = strength === 'original' ? null : pitchProfile(pcm, sampleRate);
   const shift = level => pitch ? pitchShift(referencePitch(), pitch, level) : 0;
@@ -438,15 +473,7 @@ async function prepareOutput(generation, enhanced = false) {
     if (level === 'unfiltered' || level === 'emphasis') return convertTone(pcm, sourceGain, level, 0);
     return convertTone(pcm, sourceGain, level, shift(level));
   }
-  if (strength !== 'auto') {
-    const output = render(strength);
-    if (!enhanced || generation.segments.length !== 1) return output;
-    const encoder = await session('speech_encoder', '화자 분석');
-    const target = referenceVoice.speaker.speaker_embeddings.data;
-    const before = await scoreVoice(encoder, target, await prepareOutput(generation));
-    const after = await scoreVoice(encoder, target, output);
-    return Number.isFinite(after) && after > before ? output : null;
-  }
+  if (strength !== 'auto') return render(strength);
 
   const candidates = ['balanced', 'original', 'strong'];
   if (shift('strong')) candidates.push('toneOnly');
@@ -456,10 +483,7 @@ async function prepareOutput(generation, enhanced = false) {
   postStatus('보정한 음성과 기준 녹음의 화자 유사도를 비교하고 있습니다…');
   const best = await bestTimbre(pcm, sampleRate, candidates, render,
     clip => scoreVoice(encoder, target, clip));
-  // Enhancement is selected on decoder audio. Verify the final comparison
-  // again after pitch, equalization and pause suppression.
-  if (enhanced && !(best.score > generation.auto.score)) best.pcm = null;
-  generation[cache] = best;
+  take.auto = best.pcm;
   return best.pcm;
 }
 
@@ -487,9 +511,7 @@ self.onmessage = async ({ data }) => {
   try {
     if (data.enhance) {
       if (!lastGeneration) throw new Error('음성을 먼저 생성해 주세요.');
-      if (lastGeneration.improved === undefined) lastGeneration.improved = await enhance(lastGeneration);
-      if (!lastGeneration.improved) return self.postMessage({ unchanged: true });
-      const pcm = await prepareOutput(lastGeneration, true);
+      const pcm = await enhance(lastGeneration);
       if (!pcm) return self.postMessage({ unchanged: true });
       const audio = encodeMp3(pcm);
       self.postMessage({ audio }, [audio.buffer]);

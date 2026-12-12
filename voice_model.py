@@ -102,6 +102,28 @@ def apply_speech_envelope(samples, gain):
     return samples * envelope.astype(np.float32)
 
 
+def clean_reference(samples, size, active, gain):
+    """Check the raw noise floor inside the recording, excluding edge padding."""
+    import numpy as np
+
+    frames = samples[:len(samples) // size * size].reshape(-1, size)
+    active = active[:len(frames)]
+    indices = np.flatnonzero(active)
+    if len(indices) < 15:
+        return False
+    power = np.mean((frames.astype(np.float32) / 32768) ** 2, axis=1)
+    internal = slice(indices[0], indices[-1])
+    quiet = power[internal][gain[internal] == 0]
+    if len(quiet) < 20:
+        return False
+
+    def level(values):
+        return np.sort(values)[int(len(values) * 0.75)]
+
+    noise = level(quiet)
+    return noise <= 0.002 ** 2 and level(power[active]) > noise * 10 ** 3.5
+
+
 def clean_speech(pcm, is_reference):
     """Suppress noise and preserve the timeline of the original 48 kHz recording."""
     import numpy as np
@@ -138,8 +160,11 @@ def clean_speech(pcm, is_reference):
         label = "기준 음성" if is_reference else "변환할 발화"
         raise InvalidAudio(f"{label}에서 말소리를 찾기 어렵습니다. 마이크 가까이에서 다시 녹음해 주세요.")
     gain = np.clip((22 - distance_transform_edt(~speech)) / 6, 0, 1)
-    filtered = resample_poly(padded[:len(samples)].astype(np.float32), 1, 2)
-    result = apply_speech_envelope(filtered, gain) * level
+    if is_reference and clean_reference(samples, size, active, gain):
+        filtered = resample_poly(samples.astype(np.float32), 1, 2)
+    else:
+        filtered = resample_poly(padded[:len(samples)].astype(np.float32), 1, 2) * level
+    result = apply_speech_envelope(filtered, gain)
     if not is_reference:
         # Suppress decoder noise inside quiet pauses, preserving 90 ms
         # around even faint sounds. Leave the model input unchanged.
@@ -320,8 +345,6 @@ def conversion_output(model, waveform, reference, tone, source_gain, strength):
     """Rank postprocessed versions of one decode against the pooled reference."""
     import numpy as np
     import torch
-    import torchaudio
-    from torch.nn.functional import cosine_similarity
 
     rate = model.sr
     samples = waveform[0].cpu().numpy()
@@ -348,6 +371,33 @@ def conversion_output(model, waveform, reference, tone, source_gain, strength):
     if strength != "auto":
         return render(strength)
 
+    candidates = ["balanced", "original", "strong"]
+    if abs(gap) >= 0.5:
+        candidates.append("tone_only")
+    if tone is not None:
+        candidates.extend(["unfiltered", "emphasis"])
+    return best_timbre(model, waveform, model.ref_dict["embedding"], candidates, render)
+
+
+def reading_output(model, waveform, tone):
+    """Compare tone and dynamics per phrase without shifting TTS pitch."""
+    if tone is None:
+        return waveform
+
+    def render(level):
+        return waveform if level == "unfiltered" else match_tone(waveform, model.sr, tone, level)
+
+    return best_timbre(model, waveform, model.conds.gen["embedding"],
+                       ["original", "strong", "emphasis", "unfiltered"], render)
+
+
+def best_timbre(model, waveform, target_embedding, candidates, render):
+    import numpy as np
+    import torchaudio
+    from torch.nn.functional import cosine_similarity
+
+    rate = model.sr
+    samples = waveform[0].cpu().numpy()
     count = math.ceil(len(samples) / (10 * rate))
     ranges = []
     step = round(rate * 0.04)
@@ -358,15 +408,9 @@ def conversion_output(model, waveform, reference, tone, source_gain, strength):
         if active >= 6 and end - start >= rate * 0.5:
             ranges.append((start, end, active))
     if not ranges:
-        return render("balanced")
+        return render(candidates[0])
 
-    candidates = ["balanced", "original", "strong"]
-    if abs(gap) >= 0.5:
-        candidates.append("tone_only")
-    if tone is not None:
-        candidates.extend(["unfiltered", "emphasis"])
     best, highest = None, -math.inf
-    target_embedding = model.ref_dict["embedding"]
     for level in candidates:
         output = render(level)
         score = 0
@@ -514,7 +558,7 @@ def generate(mode, reference, text, source, *, exaggeration=0.5, speed=1.0, stre
                     pending_gap = 0
                     for chunk, pause in reading_groups(text, typical_pause):
                         clip = model.generate(chunk, language_id="ko", exaggeration=exaggeration)
-                        clip = match_tone(clip, model.sr, tone)
+                        clip = reading_output(model, clip, tone)
                         if pending_gap > 0 and typical_pause:
                             pending_gap -= edge_silence(clip, model.sr, leading=True)
                         if pending_gap > 0:

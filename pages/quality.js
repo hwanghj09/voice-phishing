@@ -127,6 +127,22 @@ const halfBand = Array.from({ length: 10 }, (_, i) => {
   return window * Math.sin(Math.PI * n / 2) / (Math.PI * n);
 });
 
+// Check only internal pauses well away from speech. Digital padding before
+// or after a noisy recording is not evidence of a quiet room.
+function cleanReference(samples, size, active, gain) {
+  const quiet = [], speech = [];
+  const last = Math.min(active.lastIndexOf(1), Math.floor(samples.length / size) - 1);
+  for (let i = active.indexOf(1); i <= last; i++) {
+    if (!active[i] && gain[i] !== 0) continue;
+    const power = meanPower(samples, i * size, (i + 1) * size);
+    (active[i] ? speech : quiet).push(power);
+  }
+  if (quiet.length < 20 || speech.length < 15) return false;
+  const level = values => values.sort((a, b) => a - b)[Math.floor(values.length * 0.75)];
+  const noise = level(quiet);
+  return noise <= 0.002 ** 2 && level(speech) > noise * 10 ** 3.5;
+}
+
 export function cleanSpeech(samples, rnnoise, isReference) {
   const size = rnnoise.frameSize;
   const count = Math.ceil(samples.length / size);
@@ -150,6 +166,11 @@ export function cleanSpeech(samples, rnnoise, isReference) {
     state.destroy();
   }
   const gain = speechEnvelope(active, isReference ? 15 : 6, isReference ? '기준 음성' : '변환할 발화');
+  if (isReference && cleanReference(samples, size, active, gain)) {
+    // Keep detection and pause fades, but avoid filtering clean harmonics.
+    filtered.fill(0);
+    for (let i = 0; i < samples.length; i++) filtered[20 + i] = samples[i] * 32768;
+  }
   const audio = new Float32Array(Math.ceil(samples.length / 2));
   for (let i = 0; i < audio.length; i++) {
     const center = 20 + i * 2;
@@ -373,7 +394,7 @@ export async function bestTimbre(samples, rate, candidates, render, score) {
       total += active * await score(pcm.subarray(start, end));
     }
     const similarity = Number.isFinite(total) ? total / frames : -Infinity;
-    // Balanced comes first and wins ties, including unavailable embeddings.
+    // Put the prior default first so it wins ties and unavailable scores.
     if (!best || similarity > best.score) best = { pcm, score: similarity };
   }
   return best ?? { pcm: samples, score: -Infinity };
